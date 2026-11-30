@@ -120,3 +120,5 @@ DTC_FLAGS_mt7986a-bananapi-bpi-r3-mini := -@
 DTC_FLAGS_mt7988a-bananapi-bpi-r4 := -@
 DTC_FLAGS_mt7988a-bananapi-bpi-r4-2g5 := -@
 DTC_FLAGS_mt8395-radxa-nio-12l := -@
+dtb-$(CONFIG_ARCH_MEDIATEK) += mt6771-cosmo-communicator-ssd2092-stockdtbo.dtb
+DTC_FLAGS_mt6771-cosmo-communicator-ssd2092-stockdtbo := -@
