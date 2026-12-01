@@ -5060,3 +5060,30 @@ charger registers were compared. Next: read the TCPC (0x4e) registers
 with i2cdump (i2c-tools is installed, /usr/sbin) against the stock dump
 in docs/power-stock.md; a battery disconnect would reset the chip. Parked
 by the user 2026-12-04 (left-port USB tests are slow to run).
+
+## 2026-12-05: audio: voice-path fixes split out as their own branch
+
+Branch `audio-speech-path`, cut from origin/main 10a4958, holds only the
+three ASoC delta files that the voice path needs; they are whole files
+under `kernel/delta/sound/soc/mediatek/`, byte-identical to the same
+paths on the modem-calls branch.
+- `common/mtk-afe-platform-driver.c`: `mtk_afe_pcm_pointer()` returns 0
+  for a front end whose DAI id is not a memif (id at or above
+  `afe->memif_size`), instead of indexing past `afe->memif`.
+- `mt8183/mt8183-dai-pcm.c`: PCM_MODE and PCM2_MODE are a 2-bit field
+  (0 8 kHz, 1 16 kHz, 2 32 kHz, 3 48 kHz); the general AFE rate code from
+  `mt8183_rate_transform()` only fits at 8 kHz.
+- `mt8183/mt6771-cosmo.c`: Hostless_Speech front end and PCM 2 back end,
+  "Modem Out" and "Modem In" endpoints on AFE_TO_MD1 and MD1_TO_AFE,
+  "Earpiece" on the MT6358 receiver, "Secondary Mic" on AIN2.
+None of it uses a symbol or header from outside sound/soc. Compared
+against v6.18.58 files fetched from the pinned commit (not a local
+build tree); not compiled in this session. Running on one SSD2092 unit
+for calls (earpiece, loudspeaker, microphone) with ordinary playback and
+capture still working; not re-tested from this branch.
+
+2026-12-07 addendum: the same three files (checked byte for byte against
+this branch) were compiled in the tree with a full kernel build on a
+local branch and booted on the SSD2092 unit; calls in and out used the
+in-tree modules (earpiece, microphone; Hostless_Speech shows up as PCM
+device 7). Still not tested on an NT36672 unit.

@@ -89,10 +89,21 @@ SND_SOC_DAILINK_DEFS(capture_mono,
 	DAILINK_COMP_ARRAY(COMP_DUMMY()),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+/* Voice call: ADDA <-> PCM 2 (modem 1), no memory interface involved */
+SND_SOC_DAILINK_DEFS(hostless_speech,
+	DAILINK_COMP_ARRAY(COMP_CPU("Hostless Speech DAI")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
 /* BE */
 SND_SOC_DAILINK_DEFS(primary_codec,
 	DAILINK_COMP_ARRAY(COMP_CPU("ADDA")),
 	DAILINK_COMP_ARRAY(COMP_CODEC("mt6358-sound", "mt6358-snd-codec-aif1")),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(pcm2,
+	DAILINK_COMP_ARRAY(COMP_CPU("PCM 2")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
 #define COSMO_FE(_name, _dir, _link)					\
@@ -124,6 +135,15 @@ static struct snd_soc_dai_link cosmo_dai_links[] = {
 	COSMO_FE("Capture_2", capture_only, capture2),
 	COSMO_FE("Capture_3", capture_only, capture3),
 	COSMO_FE("Capture_Mono_1", capture_only, capture_mono),
+	{
+		.name = "Hostless_Speech",
+		.stream_name = "Hostless_Speech",
+		.trigger = { SND_SOC_DPCM_TRIGGER_PRE,
+			     SND_SOC_DPCM_TRIGGER_PRE },
+		.dynamic = 1,
+		.ignore_suspend = 1,
+		SND_SOC_DAILINK_REG(hostless_speech),
+	},
 
 	/* BE */
 	{
@@ -132,6 +152,12 @@ static struct snd_soc_dai_link cosmo_dai_links[] = {
 		.ignore_suspend = 1,
 		SND_SOC_DAILINK_REG(primary_codec),
 	},
+	{
+		.name = "PCM 2",
+		.no_pcm = 1,
+		.ignore_suspend = 1,
+		SND_SOC_DAILINK_REG(pcm2),
+	},
 };
 
 static const struct snd_soc_dapm_widget cosmo_dapm_widgets[] = {
@@ -139,6 +165,29 @@ static const struct snd_soc_dapm_widget cosmo_dapm_widgets[] = {
 	SND_SOC_DAPM_HP("Headphone", NULL),
 	SND_SOC_DAPM_MIC("Headset Mic", NULL),
 	SND_SOC_DAPM_MIC("Built-in Mic", NULL),
+	/* MT6358 RCV output (stock Voice_Amp_Switch): the handset receiver */
+	SND_SOC_DAPM_SPK("Earpiece", NULL),
+	/*
+	 * Second built-in mic on AIN2 (stock builtin_Mic_Mic1_Inverse, IN_ADC3),
+	 * at the Enter-key end. Without an endpoint behind AIN2 the card, being
+	 * fully routed, powers the ADC down as soon as a PGA mux selects AIN2.
+	 */
+	SND_SOC_DAPM_MIC("Secondary Mic", NULL),
+	/*
+	 * The modem (MD1) on the far side of PCM 2. With fully_routed the AFE's
+	 * AFE_TO_MD1 / MD1_TO_AFE pins are not endpoints by themselves, so
+	 * without these the PCM 2 widgets never power up (PCM_2_EN stays off)
+	 * even while the Hostless_Speech PCM runs.
+	 */
+	SND_SOC_DAPM_SINK("Modem Out"),
+	SND_SOC_DAPM_SIGGEN("Modem In"),
+};
+
+static const struct snd_soc_dapm_route cosmo_dapm_routes[] = {
+	{ "Modem Out", NULL, "AFE_TO_MD1" },
+	{ "MD1_TO_AFE", NULL, "Modem In" },
+	{ "Earpiece", NULL, "Receiver" },
+	{ "AIN2", NULL, "Secondary Mic" },
 };
 
 static const struct snd_kcontrol_new cosmo_snd_controls[] = {
@@ -146,6 +195,8 @@ static const struct snd_kcontrol_new cosmo_snd_controls[] = {
 	SOC_DAPM_PIN_SWITCH("Headphone"),
 	SOC_DAPM_PIN_SWITCH("Headset Mic"),
 	SOC_DAPM_PIN_SWITCH("Built-in Mic"),
+	SOC_DAPM_PIN_SWITCH("Earpiece"),
+	SOC_DAPM_PIN_SWITCH("Secondary Mic"),
 };
 
 /*
@@ -181,6 +232,8 @@ static struct snd_soc_card cosmo_card = {
 	.num_links = ARRAY_SIZE(cosmo_dai_links),
 	.dapm_widgets = cosmo_dapm_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(cosmo_dapm_widgets),
+	.dapm_routes = cosmo_dapm_routes,
+	.num_dapm_routes = ARRAY_SIZE(cosmo_dapm_routes),
 	.controls = cosmo_snd_controls,
 	.num_controls = ARRAY_SIZE(cosmo_snd_controls),
 	.fully_routed = true,

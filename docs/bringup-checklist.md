@@ -76,7 +76,7 @@ yet confirmed.
 
 | | Block | Part / location | Mainline | Notes | Phase |
 |---|---|---|---|---|---|
-| ✅ | SoC audio + codec | MT8183 AFE + MT6358 codec | yes + delta | playback works (A1); AFE clock-gate fix in `mt8183-afe-pcm.c`; UCM profile `cosmo` (HiFi, Speaker at the stock -2 dB HP-buffer drive); `mt6358.c` reports the stored HP/lineout gain; microphone not done; hiss while a stream is open | P6 |
+| ✅ | SoC audio + codec | MT8183 AFE + MT6358 codec | yes + delta | playback works (A1); AFE clock-gate fix in `mt8183-afe-pcm.c`; UCM profile `cosmo` (HiFi, Speaker at the stock -2 dB HP-buffer drive); `mt6358.c` reports the stored HP/lineout gain; voice-path fixes (PCM 2 rate field in `mt8183-dai-pcm.c`, hostless front-end pointer in `mtk-afe-platform-driver.c`, Hostless_Speech and PCM 2 links plus Earpiece and Secondary Mic pins in `mt6771-cosmo.c`); microphone not done; hiss while a stream is open | P6 |
 | ✅ | Speaker amp | two GPIO amps (GPIO153, GPIO111) | yes (DT) | fed from the MT6358 headphone buffers as stock (A2); no RT5509 fitted | P6 |
 | 🔶 | Headset jack | MT6358 ACCDET | check | headphone playback works; plug detection (ACCDET) and headset mic not done | P6 |
 
