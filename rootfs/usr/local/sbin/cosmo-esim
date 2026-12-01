@@ -1,0 +1,45 @@
+#!/bin/sh
+# cosmo-esim: run lpac against the Cosmo's eSIM chip.
+#   sudo cosmo-esim chip info
+#   sudo cosmo-esim profile list
+#   sudo cosmo-esim profile download -a 'LPA:1$server$code'
+# The eSIM chip sits behind the AW6302 SIM switch on the SIM2 lines. This
+# script turns the switch to the chip, boots the modem (radio off) if it is
+# not up, points the AT port at SIM protocol 2 and runs lpac. ModemManager is
+# stopped meanwhile because it owns the AT port.
+set -u
+AT=/dev/wwan0at0
+at() { python3 - "$@" <<'PY'
+import os, re, select, sys, time
+fd = os.open("/dev/wwan0at0", os.O_RDWR | os.O_NONBLOCK)
+for c in sys.argv[1:]:
+    os.write(fd, c.encode() + b"\r"); end = time.time() + 15; buf = b""
+    while time.time() < end:
+        if select.select([fd], [], [], 0.2)[0]:
+            try: buf += os.read(fd, 4096)
+            except BlockingIOError: pass
+            s = buf.rstrip()
+            if s.endswith(b"OK") or s.endswith(b"ERROR") or re.search(rb"ERROR: \d+$", s): break
+    last = [x for x in buf.decode("latin1").split() if x][-1:] or ["?"]
+    if c.endswith("?"): print(c, "->", " ".join(buf.decode("latin1").split())[:80])
+os.close(fd)
+PY
+}
+[ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
+MM=$(systemctl is-active ModemManager)
+systemctl stop ModemManager
+if [ ! -e $AT ] || ! grep -q "at done\|net done" /sys/kernel/debug/cosmo-md1/status 2>/dev/null; then
+	systemctl stop cosmo-lte.service 2>/dev/null
+	python3 /usr/local/lib/cosmo-lte/aw6302.py card2 || exit 1
+	systemctl start cosmo-lte.service
+	i=0; while [ ! -e $AT ] && [ $i -lt 40 ]; do sleep 1; i=$((i + 1)); done
+	sleep 3
+	at ATE0 "AT+CFUN=4"
+	sleep 4
+fi
+at ATE0 "AT+ESUO=5" "AT+CCHC=1" "AT+ESIMS?"
+LPAC_APDU=at LPAC_APDU_AT_DEVICE=$AT lpac "$@"
+rc=$?
+at "AT+ESUO=4"
+[ "$MM" = active ] && systemctl start ModemManager
+exit $rc

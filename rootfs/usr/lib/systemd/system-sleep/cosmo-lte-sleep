@@ -1,0 +1,45 @@
+#!/bin/sh
+# Modem across system sleep.
+#
+# SUSPEND_MODEM=stop (default): modem off across sleep. After resume the
+# daemon is started again 30 s later, by a timer the next sleep cancels: when
+# a suspend attempt fails and logind tries again every few seconds (USB host
+# attached: mtu3 "ip sleep failed"), the modem must not be booted and shut
+# down on every attempt.
+#
+# SUSPEND_MODEM=keep (experiment, 2026-12-01): the modem core stays up while
+# the AP sleeps, as on Android, so calls and SMS can still arrive. Only the
+# driver status is logged before and after; cosmo-lte's own watch loop
+# restarts the modem if it did not survive.
+F=/run/cosmo-lte/was-active
+T=cosmo-lte-resume
+S=/sys/kernel/debug/cosmo-md1/status
+MODE=$(sed -n 's/^SUSPEND_MODEM=//p' /etc/cosmo-lte.conf 2>/dev/null | tail -1)
+
+if [ "$MODE" = keep ]; then
+    case "$1" in
+        pre|post)
+            st=$(grep -E "md exception|wdt|^stage" $S 2>/dev/null | tr '\n' ' ')
+            echo "cosmo-lte-sleep $1 (modem kept): $st" > /dev/kmsg ;;
+    esac
+    exit 0
+fi
+
+case "$1/$2" in
+    pre/*)
+        if systemctl -q is-active $T.timer; then
+            systemctl stop $T.timer          # still waiting from the last resume
+            mkdir -p /run/cosmo-lte; : > $F
+        elif systemctl -q is-active cosmo-lte.service; then
+            mkdir -p /run/cosmo-lte; : > $F
+            systemctl stop cosmo-lte.service
+        fi ;;
+    post/*)
+        if [ -e $F ]; then
+            rm -f $F
+            systemctl reset-failed $T.timer $T.service 2>/dev/null
+            systemd-run --quiet --collect --unit=$T --on-active=30 \
+                systemctl start --no-block cosmo-lte.service
+        fi ;;
+esac
+exit 0

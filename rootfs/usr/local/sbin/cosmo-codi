@@ -1,0 +1,727 @@
+#!/usr/bin/python3 -I
+"""cosmo-codi: link to the Cosmo's cover-display MCU (STM32, "CoDi").
+
+The STM32 sits on UART1 (/dev/ttyS1, 115200 8N1). Its reset line is GPIO77
+(high = held in reset). After a reset it prints a bootloader banner and
+then exchanges binary frames with the SoC:
+
+    "X!X!" | u32 total length | u32 command | u32 sequence | payload
+
+All integers are big-endian. Frames from the SoC carry sequence 1234,
+frames from the STM32 carry 0. Strings are u32 length + bytes + NUL.
+The STM32 asks for status with GET commands and expects the matching INFO
+command back. Command numbers and payload layouts here were observed on the
+stock firmware; unknown requests are logged and left unanswered.
+
+The STM32 also switches the right USB-C port's data lines: after every
+STM32 reset it needs SYNC_RIGHT_USB_OTG_STATUS type 2, then type 1 (what
+Android sends on a right-port attach); until then a device on the right
+port never reaches the SoC. Left-port USB keeps working in that state.
+
+The lid (kernel gpio-keys SW_LID) is forwarded as stock does: on close the
+lid-close sequence (cover status 0), on open cover status 1 (stock
+PhoneWindowManager: AMOLEDISON_COVER_MSG_ID "0" on close, "1" on open).
+While the lid is shut the screen presses keys, so the keyboard is
+inhibited until it opens (stock: coverClosedIgnoreKeys). The fingerprint
+side key (PMIC home key, KEY_PROG1 in the device tree) lights the cover
+display at any time. The silver key reaches the SoC only as an STM32
+request (CMD_ST32_SET_LOCK); it is passed on as KEY_PROG2 on a uinput
+device "Cosmo silver key", for the desktop to bind.
+
+Control: write a line to /run/cosmo-codi.cmd ("wake", "time", "battery",
+"usb", "reset", "mouse on|off", "raw <cmd> <hex payload>").
+
+With the lid open the cover display is a touchpad (uinput device "Cosmo
+cover display touchpad"): SET_CODI_STATUS 1, 7, 1 and SET_MOUSE 1, 1 as
+Gemian codi-app sends on lid open; the STM32 then reports MOUSE_INFO frames
+(mode 3 touch, 1 move with a relative step, 2 release). The upper cover key
+(PMIC home key, KEY_PROG1) is the left button and the lower one (gpio-keys
+KEY_PROG3, GPIO11) the right button; a tap is a left click. With the lid
+shut the keys do what they did before.
+"""
+import os, sys, time, struct, select, termios, signal, subprocess, errno, fcntl
+
+TTY = "/dev/ttyS1"
+RESET_GPIO = "77"
+CTL = "/run/cosmo-codi.cmd"
+# Kernel cosmo-fusb301a: power-cycles the right port while it is the host.
+REPLUG = "/sys/bus/i2c/devices/3-0025/replug"
+BAT = "/sys/class/power_supply/battery"
+LID = "/dev/input/by-path/platform-gpio-keys-event"
+EVENT = struct.Struct("llHHi")    # struct input_event (64-bit)
+PMIC_KEYS = "/dev/input/by-path/platform-mt6358-keys-event"
+KEYBOARD = "Integrated keyboard"
+EV_KEY, EV_SW, SW_LID, KEY_PROG1 = 1, 5, 0, 148
+EVIOCGSW_1 = 0x8001451B           # EVIOCGSW(1): switch state bits 0-7
+KEY_PROG2, BUS_VIRTUAL, EV_SYN = 149, 6, 0
+UI_SET_EVBIT, UI_SET_KEYBIT, UI_DEV_CREATE = 0x40045564, 0x40045565, 0x5501
+ST32_SET_LOCK = 45                # STM32 request on a silver key press
+SEQ = 1234
+STALL_BYTES = 1024                # TX queue past this = link not draining
+SEND_TIMEOUT = 0.5                # longest wait for room in the TX queue
+MAGIC = b"X!X!"
+
+# Command numbers (stock firmware).
+GET_DATETIME, INFO_DATETIME = 7, 8
+INFO_COVER_STATUS = 16
+INFO_WIFI_STATUS = 19
+INFO_BATTERY_LEVEL = 42
+INFO_MODEM_SIGNAL = 111
+INFO_SCREEN_OFF_TIMEOUT = 131
+COVER_STATE = 121          # sent by stock on lid close: 1, 0, 1
+SYNC_SYS_SLEEP_STATUS = 143
+SET_MOUSE = 146            # to the STM32: u8 on/off, u8 0 absolute / 1 relative
+MOUSE_INFO = 147           # from the STM32: u8 mode, s16 x, s16 y
+SYNC_RIGHT_USB_OTG_STATUS = 144
+MTK_DATA_CHANGE_ALERT = 126  # to the STM32: u32 type, u32 data1 (stock: 1, 0 after a call)
+MTK_CALL_INFO = 103       # to the STM32: u32 modem, u32 action, str id, str name, str msisdn, u32 icon
+ST32_ACTION_CALL = 53      # from the STM32: u32 action (0 dial), u32 sim, u32 line, u32 type, str msisdn, ...
+CALL_IDLE, CALL_INCOMING, CALL_ACTIVE, CALL_OUTGOING = 0, 1, 2, 13   # u16 type: 0 left, 1, 2 (stock F14: 2 then 1)
+
+def log(*a):
+    print(*a, flush=True)
+
+def frame(cmd, payload=b""):
+    return MAGIC + struct.pack(">III", 16 + len(payload), cmd, SEQ) + payload
+
+def u16(v): return struct.pack(">H", v & 0xFFFF)
+def u32(v): return struct.pack(">I", v & 0xFFFFFFFF)
+def s32(v): return struct.pack(">i", v)
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+def battery_payload():
+    try:
+        cap = int(read(BAT + "/capacity", "0"))
+    except ValueError:
+        cap = 0
+    charging = read(BAT + "/status") in ("Charging", "Full")
+    return u16(max(0, min(cap, 100)) + (128 if charging else 0))
+
+def time_payload():
+    t = time.localtime()
+    tz = -(time.altzone if t.tm_isdst else time.timezone) * 1000
+    # day, month (0-based), year, hour, minute, second, zone offset in ms
+    return (u32(t.tm_mday) + u32(t.tm_mon - 1) + u32(t.tm_year) + u32(t.tm_hour)
+            + u32(t.tm_min) + u32(t.tm_sec) + s32(tz))
+
+def wifi_payload():
+    if read("/sys/class/net/wlan0/operstate") != "up":
+        return u16(0) + u32(0)
+    level = 0
+    for line in read("/proc/net/wireless").splitlines()[2:]:
+        parts = line.split()
+        if parts and parts[0].rstrip(":") == "wlan0":
+            try:
+                level = int(float(parts[2]) * 100 / 70)
+            except (IndexError, ValueError):
+                pass
+    return u16(7) + u32(level)  # stock sent 7 while connected
+
+# GET request -> (INFO reply, payload builder). Status flags we do not
+# track yet answer "off" (u16 0).
+OFF = lambda: u16(0)
+REPLIES = {
+    GET_DATETIME: (INFO_DATETIME, time_payload),
+    10: (11, OFF),        # location
+    13: (14, OFF),        # torch
+    18: (INFO_WIFI_STATUS, wifi_payload),
+    21: (22, OFF),        # Bluetooth
+    24: (25, OFF),        # battery saver
+    27: (28, OFF),        # flight mode
+    30: (31, OFF),        # hotspot
+    33: (34, OFF),        # mobile data
+    36: (37, OFF),        # do not disturb
+    41: (INFO_BATTERY_LEVEL, battery_payload),
+    114: (INFO_MODEM_SIGNAL, lambda: s32(-1) + s32(-1) + u32(0)),  # no modem
+    130: (INFO_SCREEN_OFF_TIMEOUT, lambda: u32(30000)),
+}
+QUIET = {SYNC_SYS_SLEEP_STATUS}
+
+class SilverKey:
+    """uinput device that reports the silver key as KEY_PROG2."""
+    def __init__(self):
+        if not os.path.exists("/dev/uinput"):
+            subprocess.run(["modprobe", "uinput"], check=False)
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, KEY_PROG2)
+        # struct uinput_user_dev: name[80], input_id, ff_effects_max, abs[4][64]
+        os.write(self.fd, struct.pack("80sHHHHi256i", b"Cosmo silver key",
+                                      BUS_VIRTUAL, 0, 0, 0, 0, *([0] * 256)))
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+
+    def press(self):
+        for value in (1, 0):
+            os.write(self.fd, EVENT.pack(0, 0, EV_KEY, KEY_PROG2, value))
+            os.write(self.fd, EVENT.pack(0, 0, EV_SYN, 0, 0))
+
+EV_REL, REL_X, REL_Y, BTN_LEFT, BTN_RIGHT = 2, 0, 1, 0x110, 0x111
+UI_SET_RELBIT = 0x40045566
+KEY_PROG3 = 202
+# Touchpad feel. The STM32 is asked for absolute finger positions (SET_MOUSE
+# 1, 0): frames every 17-35 ms with a resolution of one unit over about
+# 260 x 1070. Its relative mode (SET_MOUSE 1, 1) only reports once the finger
+# has moved 21 units, every 35-100 ms, which makes fine pointing impossible.
+# GAIN_ABS scales position changes; each TICK seconds SHARE of the move still
+# owed is paid out, so the pointer glides between frames. GAIN is for relative
+# frames, should the chip send them.
+GAIN_ABS, GAIN, SHARE, TICK = 1.0, 0.8, 0.7, 0.008
+# The chip marks touch-down and lift by sending the same position twice within
+# a few milliseconds. Gaps of 100-250 ms happen in the middle of a move, so a
+# gap alone ends a touch only after TOUCH_GAP, and never counts as a tap.
+TOUCH_GAP, MARK = 0.5, 0.006
+TAP_TIME, TAP_MOVE = 0.30, 14
+
+class TouchPad:
+    """Cover display as a touchpad: uinput relative pointer, two buttons.
+
+    Protocol and tap rule from Gemian codi-app (CodiFunctions.MouseInfo):
+    mode 3 followed by mode 2 is a tap; steps beyond +-200 are noise; the
+    cover display is turned against the main screen, so x and y swap and
+    change sign.
+    """
+    def __init__(self):
+        if not os.path.exists("/dev/uinput"):
+            subprocess.run(["modprobe", "uinput"], check=False)
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_LEFT)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_RIGHT)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_REL)
+        fcntl.ioctl(self.fd, UI_SET_RELBIT, REL_X)
+        fcntl.ioctl(self.fd, UI_SET_RELBIT, REL_Y)
+        os.write(self.fd, struct.pack("80sHHHHi256i", b"Cosmo cover display touchpad",
+                                      BUS_VIRTUAL, 0, 0, 0, 0, *([0] * 256)))
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+        self.tap = False
+        self.px = self.py = 0.0     # move still to pay out
+        self.last = None            # absolute mode: (time, x, y) of the last frame
+        self.down = 0.0             # when this touch began
+        self.moved = 0              # distance covered in this touch
+        self.frames = 0             # frames of this touch
+
+    def emit(self, etype, code, value):
+        os.write(self.fd, EVENT.pack(0, 0, etype, code, value))
+
+    def button(self, code, value):
+        self.emit(EV_KEY, code, value)
+        self.emit(EV_SYN, 0, 0)
+
+    def absolute(self, x, y):
+        now = time.monotonic()
+        if x < 0 or y < 0:          # a zero that arrives as -256
+            return
+        last = self.last
+        if last is not None and now - last[0] < MARK and (x, y) == last[1:]:
+            if self.frames > 1:
+                self.finish(True)   # lift marker
+            return                  # (else: the touch-down marker)
+        if last is None or now - last[0] > TOUCH_GAP or \
+                abs(x - last[1]) > 120 or abs(y - last[2]) > 300:
+            self.finish(False)      # a new touch: nothing to move yet
+            self.down, self.moved, self.frames = now, 0, 0
+        else:
+            dx, dy = x - last[1], y - last[2]
+            self.moved += abs(dx) + abs(dy)
+            self.px += -dy * GAIN_ABS
+            self.py += -dx * GAIN_ABS
+        self.frames += 1
+        self.last = (now, x, y)
+        self.tick()
+
+    def finish(self, lifted):
+        """The touch is over. Only a lift the chip marked can be a tap: a short
+        touch that did not move."""
+        last, self.last = self.last, None
+        if lifted and last is not None and last[0] - self.down < TAP_TIME and self.moved < TAP_MOVE:
+            self.px = self.py = 0.0
+            self.button(BTN_LEFT, 1)
+            self.button(BTN_LEFT, 0)
+
+    def info(self, mode, x, y):
+        if mode == 0:
+            self.absolute(x, y)
+            return
+        if x == -256:               # relative frames: zero arrives as -256
+            x = 0
+        if y == -256:
+            y = 0
+        if self.tap and mode == 2:
+            self.tap = False
+            self.button(BTN_LEFT, 1)
+            self.button(BTN_LEFT, 0)
+            return
+        self.tap = mode == 3
+        if abs(x) > 200 or abs(y) > 200:
+            return
+        self.px += -y * GAIN
+        self.py += -x * GAIN
+        self.tick()
+
+    def busy(self):
+        return self.last is not None or abs(self.px) >= 1 or abs(self.py) >= 1
+
+    def tick(self):
+        if self.last is not None and time.monotonic() - self.last[0] > TOUCH_GAP:
+            self.finish(False)
+        sx = self.px if abs(self.px) < 3 else self.px * SHARE
+        sy = self.py if abs(self.py) < 3 else self.py * SHARE
+        dx, dy = int(sx), int(sy)
+        self.px -= dx
+        self.py -= dy
+        if dx or dy:
+            self.emit(EV_REL, REL_X, dx)
+            self.emit(EV_REL, REL_Y, dy)
+            self.emit(EV_SYN, 0, 0)
+
+def cstr(text):
+    b = text.encode("utf-8")
+    return u32(len(b)) + b
+
+
+def rstr(buf, off):
+    n = struct.unpack_from(">I", buf, off)[0]
+    return buf[off + 4:off + 4 + n].decode("utf-8", "replace"), off + 4 + n
+
+
+# ModemManager call states (MMCallState) and directions
+MM_DIALING, MM_RINGING_OUT, MM_RINGING_IN, MM_ACTIVE, MM_HELD = 1, 2, 3, 4, 5
+COVER_ACTION = {MM_RINGING_IN: CALL_INCOMING, MM_DIALING: CALL_OUTGOING,
+                MM_RINGING_OUT: CALL_OUTGOING, MM_ACTIVE: CALL_ACTIVE, MM_HELD: CALL_ACTIVE}
+
+
+class Calls:
+    """ModemManager voice calls over the system D-Bus (polled)."""
+    MM = "org.freedesktop.ModemManager1"
+
+    def __init__(self):
+        from gi.repository import Gio, GLib
+        self.Gio, self.GLib = Gio, GLib
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    def _call(self, path, iface, method, args=None, reply=None, timeout=2000):
+        rt = self.GLib.VariantType.new(reply) if reply else None
+        r = self.bus.call_sync(self.MM, path, iface, method, args, rt,
+                               self.Gio.DBusCallFlags.NONE, timeout, None)
+        return r.unpack() if r is not None else None
+
+    def modems(self):
+        objs = self._call("/org/freedesktop/ModemManager1", "org.freedesktop.DBus.ObjectManager",
+                          "GetManagedObjects", reply="(a{oa{sa{sv}}})")[0]
+        return [(p, i[self.MM + ".Modem.Voice"]) for p, i in objs.items()
+                if self.MM + ".Modem.Voice" in i]
+
+    def current(self):
+        """(path, state, number) of the call that matters most, or None"""
+        best = None
+        try:
+            for _, voice in self.modems():
+                for path in voice.get("Calls", []):
+                    props = self._call(path, "org.freedesktop.DBus.Properties", "GetAll",
+                                       self.GLib.Variant("(s)", (self.MM + ".Call",)),
+                                       "(a{sv})")[0]
+                    st = int(props.get("State", 0))
+                    if st not in COVER_ACTION:
+                        continue
+                    rank = 0 if st == MM_RINGING_IN else 1
+                    if best is None or rank < best[0]:
+                        best = (rank, path, st, str(props.get("Number", "")))
+        except Exception as e:
+            log("calls: ModemManager not reachable:", e)
+            return None
+        return best[1:] if best else None
+
+    def accept(self, path):
+        self._call(path, self.MM + ".Call", "Accept", timeout=10000)
+
+    def hangup(self, path):
+        self._call(path, self.MM + ".Call", "Hangup", timeout=10000)
+
+    def dial(self, number):
+        modems = self.modems()
+        if not modems:
+            raise RuntimeError("no modem with voice support")
+        path = self._call(modems[0][0], self.MM + ".Modem.Voice", "CreateCall",
+                          self.GLib.Variant("(a{sv})", ({"number": self.GLib.Variant("s", number)},)),
+                          "(o)", timeout=10000)[0]
+        self._call(path, self.MM + ".Call", "Start", timeout=30000)
+
+
+class Link:
+    def __init__(self):
+        self.fd = os.open(TTY, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        self.silver = None
+        self.pad = None
+        a = termios.tcgetattr(self.fd)
+        a[0] = 0                                    # iflag: raw
+        a[1] = 0                                    # oflag
+        a[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+        a[3] = 0                                    # lflag
+        a[4] = a[5] = termios.B115200
+        termios.tcsetattr(self.fd, termios.TCSANOW, a)
+        termios.tcflush(self.fd, termios.TCIOFLUSH)
+        self.buf = b""
+        self.pending = b""
+        self.unknown = set()
+        self.stalled = False
+
+    def send(self, cmd, payload=b""):
+        # Never block the main loop on the UART: if the transmitter stops
+        # (seen 2026-11-20 after many failed suspend attempts: ttyS1
+        # "Unable to drain transmitter"), the lid and keyboard must keep
+        # working. Frames are small; a queue past STALL_BYTES means the
+        # link is not draining, so drop the frame instead of waiting.
+        outq = struct.unpack("i", fcntl.ioctl(self.fd, termios.TIOCOUTQ,
+                                              struct.pack("i", 0)))[0]
+        if outq > STALL_BYTES:
+            if not self.stalled:
+                log("uart stalled (%d bytes queued), dropping frames" % outq)
+                self.stalled = True
+            return
+        if self.stalled:
+            log("uart draining again (%d bytes queued)" % outq)
+            self.stalled = False
+        view = memoryview(frame(cmd, payload))
+        deadline = time.monotonic() + SEND_TIMEOUT
+        while view:
+            try:
+                view = view[os.write(self.fd, view):]
+            except BlockingIOError:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    log("uart write timed out, frame %d cut short" % cmd)
+                    return
+                select.select([], [self.fd], [], left)
+
+    def text(self, data):
+        # Plain text (bootloader banner) arrives between frames; log it a
+        # line at a time.
+        self.pending += data
+        while b"\n" in self.pending:
+            line, self.pending = self.pending.split(b"\n", 1)
+            self.flush_text(line)
+
+    def flush_text(self, data=None):
+        if data is None:
+            data, self.pending = self.pending, b""
+        data = data.strip(b"\0\r\n ")
+        if data:
+            log("stm32 text:", data.decode("ascii", "replace"))
+
+    def frames(self):
+        try:
+            self.buf += os.read(self.fd, 4096)
+        except BlockingIOError:
+            return
+        while True:
+            i = self.buf.find(MAGIC)
+            if i < 0:
+                self.text(self.buf[:-3])
+                self.buf = self.buf[-3:]
+                return
+            if i > 0:
+                self.text(self.buf[:i])
+                self.buf = self.buf[i:]
+            self.flush_text()
+            if len(self.buf) < 16:
+                return
+            ln, cmd, _ = struct.unpack_from(">III", self.buf, 4)
+            if ln < 16 or ln > 65536:
+                self.buf = self.buf[4:]
+                continue
+            if len(self.buf) < ln:
+                return
+            yield cmd, self.buf[16:ln]
+            self.buf = self.buf[ln:]
+
+    def handle(self, cmd, payload):
+        if cmd == ST32_SET_LOCK:
+            log("silver key, payload", payload.hex(" "))
+            ring = getattr(self, "ringing", None)
+            if ring is not None and getattr(self, "calls", None) is not None:
+                log("silver key: answer")
+                try:
+                    self.calls.accept(ring)
+                except Exception as e:
+                    log("answer failed:", e)
+            elif self.silver is not None:
+                self.silver.press()
+        elif cmd == MOUSE_INFO and len(payload) >= 5:
+            if self.pad is not None:
+                self.pad.info(*struct.unpack_from(">Bhh", payload))
+        elif cmd == SET_MOUSE:
+            pass                    # the STM32's answer to SET_MOUSE
+        elif cmd == ST32_ACTION_CALL and len(payload) >= 20:
+            action = struct.unpack_from(">I", payload, 0)[0]
+            number, _ = rstr(payload, 16)
+            log("cover call action %d (%d digits)" % (action, sum(c.isdigit() for c in number)))
+            calls = getattr(self, "calls", None)
+            if action == 0 and number and calls is not None:
+                try:
+                    calls.dial(number)
+                except Exception as e:
+                    log("cover dial failed:", e)
+        elif cmd in REPLIES:
+            reply, build = REPLIES[cmd]
+            self.send(reply, build())
+        elif cmd not in QUIET and cmd not in self.unknown:
+            self.unknown.add(cmd)
+            log("unanswered request %d payload %s" % (cmd, payload.hex(" ")))
+
+    def wake(self):
+        # Stock lid-close sequence; the STM32 then lights the cover display
+        # and asks for status.
+        self.send(INFO_COVER_STATUS, u16(0))
+        self.send(COVER_STATE, u32(1) + u32(0) + u32(1))
+        self.send(INFO_DATETIME, time_payload())
+        self.send(INFO_BATTERY_LEVEL, battery_payload())
+
+def right_usb(link):
+    # Stock order on a right-port attach: type 2, ~60 ms, type 1.
+    link.send(SYNC_RIGHT_USB_OTG_STATUS, u16(2))
+    time.sleep(0.06)
+    link.send(SYNC_RIGHT_USB_OTG_STATUS, u16(1))
+    # A device already powered on the right before this (plugged in through
+    # boot or an STM32 reset) can stay unseen: restart it. The driver does
+    # nothing unless the right port is the host.
+    time.sleep(0.1)
+    try:
+        with open(REPLUG, "w") as f:
+            f.write("1\n")
+    except OSError as e:
+        log("right-port replug failed:", e)
+
+def reset_stm32():
+    subprocess.run(["gpioset", "-t", "100ms,0", "-c", "gpiochip0", RESET_GPIO + "=1"], check=True)
+    subprocess.run(["gpioset", "-t", "0", "-c", "gpiochip0", RESET_GPIO + "=0"], check=True)
+
+def touchpad(link, on):
+    # Gemian codi-app on lid open: SetCoDiStatus(1, 7, 1), SetMouse(1, 1); here
+    # SetMouse(1, 0) for absolute positions (see GAIN_ABS above).
+    # SetMouse alone is refused (answer ff ff).
+    if on:
+        link.send(COVER_STATE, u32(1) + u32(7) + u32(1))
+    link.send(SET_MOUSE, bytes([on, 0]))        # 0: absolute positions
+
+def open_ctl():
+    try:
+        os.unlink(CTL)
+    except FileNotFoundError:
+        pass
+    os.mkfifo(CTL, 0o600)
+    return os.open(CTL, os.O_RDWR | os.O_NONBLOCK)
+
+def control(link, line):
+    words = line.split()
+    if not words:
+        return
+    if words[0] == "wake":
+        link.wake()
+    elif words[0] == "time":
+        link.send(INFO_DATETIME, time_payload())
+    elif words[0] == "battery":
+        link.send(INFO_BATTERY_LEVEL, battery_payload())
+    elif words[0] == "usb":
+        right_usb(link)
+    elif words[0] == "reset":
+        reset_stm32()
+        time.sleep(3)
+        link.wake()
+        right_usb(link)
+    elif words[0] == "mouse" and len(words) == 2 and words[1] in ("on", "off"):
+        touchpad(link, words[1] == "on")
+    elif words[0] == "raw" and len(words) >= 2:
+        link.send(int(words[1], 0), bytes.fromhex("".join(words[2:])))
+    else:
+        log("unknown control command:", line)
+
+def open_input(path):
+    try:
+        return os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as e:
+        log("no input", path, e)
+        return None
+
+def events(fd, etype, code):
+    try:
+        data = os.read(fd, EVENT.size * 16)
+    except BlockingIOError:
+        return
+    for i in range(0, len(data) - EVENT.size + 1, EVENT.size):
+        _, _, t, c, value = EVENT.unpack_from(data, i)
+        if t == etype and c == code:
+            yield value
+
+def lid_closed_now(fd):
+    buf = bytearray(1)
+    fcntl.ioctl(fd, EVIOCGSW_1, buf)
+    return bool(buf[0] & (1 << SW_LID))
+
+def keyboard_inhibit(on):
+    for d in os.listdir("/sys/class/input"):
+        base = os.path.join("/sys/class/input", d)
+        if d.startswith("input") and read(os.path.join(base, "name")) == KEYBOARD:
+            try:
+                with open(os.path.join(base, "inhibited"), "w") as f:
+                    f.write("1\n" if on else "0\n")
+            except OSError as e:
+                log("keyboard inhibit failed:", e)
+            return
+    log("keyboard not found")
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    link = Link()
+    try:
+        link.silver = SilverKey()
+    except OSError as e:
+        log("no silver key input:", e)
+    try:
+        link.pad = TouchPad()
+    except OSError as e:
+        log("no touchpad input:", e)
+    reset_stm32()
+    log("stm32 reset, link open on", TTY)
+    try:
+        link.calls = Calls()
+    except Exception as e:
+        link.calls = None
+        log("no call support on the cover:", e)
+    call = None             # (path, state, number) last seen
+    shown = CALL_IDLE       # what the cover display shows now
+    shown_number = ""       # number of the call shown; the idle message repeats it
+    next_call = 0.0
+    ctl = open_ctl()
+    lid = open_input(LID)
+    keys = open_input(PMIC_KEYS)
+    lid_shut = None
+    if lid is not None:
+        lid_shut = lid_closed_now(lid)
+        keyboard_inhibit(lid_shut)
+
+    def lid_changed(closed):
+        nonlocal lid_shut
+        lid_shut = closed
+        keyboard_inhibit(closed)
+        if closed:
+            link.wake()
+            touchpad(link, False)
+        else:
+            link.send(INFO_COVER_STATUS, u16(1))
+            touchpad(link, True)
+
+    woke = False
+    start = time.monotonic()
+    last_bat = None
+    next_tick = time.monotonic() + 60
+    ctlbuf = b""
+    while True:
+        fds = [link.fd, ctl] + [f for f in (lid, keys) if f is not None]
+        pad = link.pad
+        moving = pad is not None and pad.busy()
+        r, _, _ = select.select(fds, [], [], TICK if moving else 1)
+        if moving:
+            pad.tick()
+        if lid is not None and lid in r:
+            # gpio-keys carries the lid switch and the lower cover key
+            try:
+                raw = os.read(lid, EVENT.size * 16)
+            except BlockingIOError:
+                raw = b""
+            lid_events = []
+            for i in range(0, len(raw) - EVENT.size + 1, EVENT.size):
+                _, _, t, c, value = EVENT.unpack_from(raw, i)
+                if t == EV_SW and c == SW_LID:
+                    lid_events.append(value)
+                elif (t == EV_KEY and c == KEY_PROG3 and value in (0, 1)
+                      and lid_shut is False and pad is not None):
+                    pad.button(BTN_RIGHT, value)
+                elif (t == EV_KEY and c == KEY_PROG3 and value == 1
+                      and lid_shut and call is not None and link.calls is not None):
+                    log("lower cover key: hang up")
+                    try:
+                        link.calls.hangup(call[0])
+                    except Exception as e:
+                        log("hang up failed:", e)
+            for closed in lid_events:
+                log("lid", "closed" if closed else "opened")
+                lid_changed(bool(closed))
+        # A lid event can be missed across suspend (seen 2026-11-09: the
+        # keyboard stayed inhibited with the lid open), so check the
+        # kernel's switch state on every pass as well.
+        if lid is not None:
+            closed = lid_closed_now(lid)
+            if closed != lid_shut:
+                log("lid", "closed" if closed else "opened", "(state check)")
+                lid_changed(closed)
+        if keys is not None and keys in r:
+            for value in events(keys, EV_KEY, KEY_PROG1):
+                if lid_shut is False and pad is not None:
+                    if value in (0, 1):
+                        pad.button(BTN_LEFT, value)
+                elif (value == 1 and call is not None and call[1] == MM_RINGING_IN
+                      and link.calls is not None):
+                    log("side key: answer")
+                    try:
+                        link.calls.accept(call[0])
+                    except Exception as e:
+                        log("answer failed:", e)
+                elif value == 1:
+                    log("side key: cover display on")
+                    link.wake()
+        if link.fd in r:
+            for cmd, payload in link.frames():
+                link.handle(cmd, payload)
+        if ctl in r:
+            try:
+                ctlbuf += os.read(ctl, 1024)
+            except BlockingIOError:
+                pass
+            while b"\n" in ctlbuf:
+                line, ctlbuf = ctlbuf.split(b"\n", 1)
+                control(link, line.decode("utf-8", "replace"))
+        now = time.monotonic()
+        if link.calls is not None and now >= next_call:
+            next_call = now + 1
+            call = link.calls.current()
+            link.ringing = call[0] if call and call[1] == MM_RINGING_IN else None
+            want = COVER_ACTION[call[1]] if call else CALL_IDLE
+            if want != shown and (lid_shut or want == CALL_IDLE):
+                if want == CALL_INCOMING:
+                    link.wake()
+                # Stock codi-app ends a call with CallInfo action 0 carrying
+                # the same number, then MTKDataChangeAlert(1, 0); an idle
+                # message without the number leaves the call timer running.
+                number = call[2] if call else shown_number
+                log("cover call display %d -> %d" % (shown, want))
+                link.send(MTK_CALL_INFO, u32(0) + u32(want) + cstr("0") + cstr(number)
+                          + cstr(number) + u32(0))
+                if want == CALL_IDLE:
+                    link.send(MTK_DATA_CHANGE_ALERT, u32(1) + u32(0))
+                shown = want
+                shown_number = number if want != CALL_IDLE else ""
+        if not woke and now - start > 3:
+            link.wake()
+            right_usb(link)
+            if lid_shut is False:
+                link.send(INFO_COVER_STATUS, u16(1))
+                touchpad(link, True)
+            woke = True
+        if now >= next_tick:
+            next_tick = now + 60
+            link.send(INFO_DATETIME, time_payload())
+            if lid_shut is False:
+                touchpad(link, True)    # re-arm: the lid-close sequence turns it off
+            bat = battery_payload()
+            if bat != last_bat:
+                link.send(INFO_BATTERY_LEVEL, bat)
+                last_bat = bat
+
+if __name__ == "__main__":
+    main()

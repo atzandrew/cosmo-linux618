@@ -1,0 +1,127 @@
+#!/usr/bin/python3
+"""Stand-in for callaudiod on the Cosmo Communicator.
+
+GNOME Calls (and Plasma Dialer) switch the loudspeaker and mute the mic
+through org.mobian_project.CallAudio on the session bus. callaudiod itself
+drives PulseAudio card profiles, but here the call audio never goes through
+the sound server: cosmo-voice (system service, root) sets the codec and AFE
+routes for the modem's speech path. This service owns the CallAudio name and
+forwards each request to cosmo-voice as a datagram on its control socket:
+"speaker 0|1", "mute 0|1", "reset" (SelectMode 0, the end of a call).
+
+Interface as callaudiod 0.1.10 (/usr/share/dbus-1/interfaces/
+org.mobian_project.CallAudio.xml).
+"""
+import socket
+import sys
+
+from gi.repository import Gio, GLib
+
+NAME = "org.mobian_project.CallAudio"
+PATH = "/org/mobian_project/CallAudio"
+CTL_SOCK = "/run/cosmo-voice/ctl.sock"
+
+XML = """
+<node>
+  <interface name="org.mobian_project.CallAudio">
+    <method name="SelectMode">
+      <arg direction="in" name="mode" type="u"/>
+      <arg direction="out" name="success" type="b"/>
+    </method>
+    <property name="AudioMode" type="u" access="read"/>
+    <method name="EnableSpeaker">
+      <arg direction="in" name="enable" type="b"/>
+      <arg direction="out" name="success" type="b"/>
+    </method>
+    <property name="SpeakerState" type="u" access="read"/>
+    <method name="MuteMic">
+      <arg direction="in" name="mute" type="b"/>
+      <arg direction="out" name="success" type="b"/>
+    </method>
+    <property name="MicState" type="u" access="read"/>
+  </interface>
+</node>
+"""
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+class CallAudio:
+    def __init__(self):
+        self.state = {"AudioMode": 0, "SpeakerState": 0, "MicState": 1}
+        self.conn = None
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+
+    def send(self, msg):
+        try:
+            self.sock.sendto(msg.encode(), CTL_SOCK)
+            return True
+        except OSError as e:
+            log("cosmo-voice not reachable (%s): %s" % (msg, e))
+            return False
+
+    def set(self, **kw):
+        changed = {k: GLib.Variant("u", v) for k, v in kw.items() if self.state.get(k) != v}
+        self.state.update(kw)
+        if changed and self.conn:
+            self.conn.emit_signal(None, PATH, "org.freedesktop.DBus.Properties",
+                                  "PropertiesChanged",
+                                  GLib.Variant("(sa{sv}as)", (NAME, changed, [])))
+
+    def call(self, conn, sender, path, iface, method, params, inv):
+        if method == "SelectMode":
+            mode = params.unpack()[0]
+            if mode not in (0, 1):
+                inv.return_dbus_error("org.freedesktop.DBus.Error.InvalidArgs",
+                                      "mode must be 0 or 1")
+                return
+            log("SelectMode", mode)
+            if mode == 0:
+                self.send("reset")
+                self.set(AudioMode=0, SpeakerState=0, MicState=1)
+            else:
+                self.set(AudioMode=1)
+            inv.return_value(GLib.Variant("(b)", (True,)))
+        elif method == "EnableSpeaker":
+            on = params.unpack()[0]
+            log("EnableSpeaker", on)
+            ok = self.send("speaker %d" % on)
+            if ok:
+                self.set(SpeakerState=1 if on else 0)
+            inv.return_value(GLib.Variant("(b)", (ok,)))
+        elif method == "MuteMic":
+            mute = params.unpack()[0]
+            log("MuteMic", mute)
+            ok = self.send("mute %d" % mute)
+            if ok:
+                self.set(MicState=0 if mute else 1)
+            inv.return_value(GLib.Variant("(b)", (ok,)))
+
+    def get(self, conn, sender, path, iface, prop):
+        return GLib.Variant("u", self.state.get(prop, 255))
+
+
+def main():
+    ca = CallAudio()
+    node = Gio.DBusNodeInfo.new_for_xml(XML)
+    loop = GLib.MainLoop()
+
+    def acquired(conn, name):
+        ca.conn = conn
+        conn.register_object(PATH, node.interfaces[0], ca.call, ca.get, None)
+        log("serving", NAME)
+
+    def lost(conn, name):
+        log("lost or could not own", NAME)
+        loop.quit()
+
+    Gio.bus_own_name(Gio.BusType.SESSION, NAME, Gio.BusNameOwnerFlags.NONE,
+                     acquired, None, lost)
+    loop.run()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

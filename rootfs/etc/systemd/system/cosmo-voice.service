@@ -1,0 +1,16 @@
+[Unit]
+Description=Cosmo call audio (speech control on /dev/ccci_aud)
+Documentation=file:///usr/local/sbin/cosmo-voice
+After=cosmo-lte.service ModemManager.service sound.target
+
+[Service]
+EnvironmentFile=-/etc/default/cosmo-voice
+ExecStart=/usr/local/sbin/cosmo-voice serve
+# /dev/ccci_aud appears and goes with the modem (cosmo-lte); the daemon waits
+# for it and reopens it by itself, the restart is only for crashes
+Restart=always
+RestartSec=10
+Nice=-10
+
+[Install]
+WantedBy=multi-user.target

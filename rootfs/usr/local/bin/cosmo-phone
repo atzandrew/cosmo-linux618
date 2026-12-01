@@ -1,0 +1,933 @@
+#!/usr/bin/python3
+"""Phone app for the Cosmo Communicator: a small keyboard-first window.
+
+Replaces GNOME Calls, whose portrait call display does not fit the Cosmo's
+landscape screen. The Cosmo has a keyboard and is used with windows, so this
+is a desktop-style app in the system theme, not a full-screen touch dialer:
+
+- main window "전화": one entry that both filters and dials. Type a name or a
+  number; the list below shows matching contacts and recent calls. Enter dials
+  the typed number (digits) or the selected or first match. Up and Down move
+  in the list. Header: recent / contacts switch and a new-contact button.
+- call window "통화": small, kept above other windows (KWin rule on the
+  title). Incoming: Enter answers, Escape rejects. During a call digit keys
+  send DTMF; loudspeaker, mute and hang-up buttons.
+- missed-call notification.
+
+Calls come from ModemManager (system bus, polled every half second through
+the object manager, which also survives ModemManager restarts). Dialing is
+Modem.Voice.CreateCall + Call.Start; answer, hang up and DTMF go to the call
+object. Loudspeaker and mute go to the session CallAudio service
+(cosmo-callaudio, which forwards them to cosmo-voice).
+
+Data in ~/.local/share/cosmo-phone/: contacts.vcf (vCard 3.0, FN and TEL)
+and history.jsonl (one call per line).
+"""
+import json
+import os
+import re
+import sys
+import time
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "kr.cosmo.Phone"
+MM = "org.freedesktop.ModemManager1"
+MM_PATH = "/org/freedesktop/ModemManager1"
+MM_CALL = MM + ".Call"
+MM_VOICE = MM + ".Modem.Voice"
+CA = "org.mobian_project.CallAudio"
+CA_PATH = "/org/mobian_project/CallAudio"
+DATA = os.path.join(GLib.get_user_data_dir(), "cosmo-phone")
+CONTACTS = os.path.join(DATA, "contacts.vcf")
+HISTORY = os.path.join(DATA, "history.jsonl")
+
+DIALING, RINGING_OUT, RINGING_IN, ACTIVE, HELD, WAITING, TERMINATED = 1, 2, 3, 4, 5, 6, 7
+LIVE = {DIALING, RINGING_OUT, RINGING_IN, ACTIVE, HELD, WAITING}
+STATUS = {DIALING: "Dialing", RINGING_OUT: "Ringing", RINGING_IN: "Incoming call",
+          ACTIVE: "In call", HELD: "On hold", WAITING: "Call waiting"}
+RANK = {RINGING_IN: 0, WAITING: 0, ACTIVE: 1, DIALING: 2, RINGING_OUT: 2, HELD: 3}
+
+APP_NAME = "Cosmo Phone"
+VERSION = "0.1"
+AUTHOR = "Zepa Yang"
+AUTHOR_URL = "https://github.com/yangzepa"
+WEBSITE = "https://github.com/yangzepa/cosmo-linux618"
+# Title of the call card; the KWin rule (keep above, no focus stealing
+# prevention) matches it, so it is not translated.
+CALL_TITLE = "Cosmo Phone call"
+
+# Only what the system theme does not give: call colours, the call card and
+# initial avatars. Buttons keep the theme's shape (small corner radius).
+CSS = b"""
+.callname { font-size: 1.2em; font-weight: bold; }
+.dim { color: alpha(currentColor, 0.55); font-size: 0.9em; }
+.timer { font-feature-settings: "tnum"; }
+.note { color: #e0675f; font-size: 0.9em; }
+.missed { color: #e0675f; }
+.diricon { color: alpha(currentColor, 0.55); min-width: 32px; }
+image.missed { color: #e0675f; }
+button.answer { background: #2f9e4c; color: white; }
+button.answer:hover { background: #36b357; }
+button.hangup { background: #c9443d; color: white; }
+button.hangup:hover { background: #da5049; }
+@keyframes armed { from { background: #c9443d; } to { background: #ff6b62; } }
+button.hangup.armed { animation: armed 0.35s ease-in-out infinite alternate;
+                      box-shadow: 0 0 0 2px #ff8a80; }
+.callbtn { min-height: 34px; padding: 0 10px; }
+.callbtn:checked { background: alpha(currentColor, 0.85); color: #202326; }
+.callcard { border-radius: 10px; }
+.callicon { color: #2f9e4c; }
+.avatar { border-radius: 9999px; font-weight: bold; color: white; }
+.av0 { background: #5b7fd6; } .av1 { background: #3e9e8f; } .av2 { background: #b4684a; }
+.av3 { background: #8a62c4; } .av4 { background: #4f8f3c; } .av5 { background: #b4527a; }
+.calllist row { border-radius: 6px; }
+"""
+
+
+# ---------------------------------------------------------------- numbers --
+def digits(number):
+    d = "".join(c for c in (number or "") if c.isdigit() or c in "+*#")
+    if d.startswith("+82"):
+        d = "0" + d[3:]
+    return d
+
+
+def pretty(number):
+    d = digits(number)
+    if len(d) == 11 and d.startswith("01"):
+        return "%s-%s-%s" % (d[:3], d[3:7], d[7:])
+    if len(d) == 10 and d.startswith("02"):
+        return "%s-%s-%s" % (d[:2], d[2:6], d[6:])
+    if len(d) == 9 and d.startswith("02"):
+        return "%s-%s-%s" % (d[:2], d[2:5], d[5:])
+    if len(d) == 10:
+        return "%s-%s-%s" % (d[:3], d[3:6], d[6:])
+    if len(d) == 8 and d[0] in "15":
+        return "%s-%s" % (d[:4], d[4:])
+    return number or "알 수 없는 번호"
+
+
+# --------------------------------------------------------------- contacts --
+class Contacts:
+    """vCard 3.0 file with FN and TEL lines; one number per contact."""
+
+    def __init__(self):
+        self.items = []         # [{"name":, "number":}]
+        self.load()
+
+    def load(self):
+        self.items = []
+        try:
+            text = open(CONTACTS, encoding="utf-8").read()
+        except OSError:
+            return
+        for card in re.findall(r"BEGIN:VCARD(.*?)END:VCARD", text, re.S):
+            name = number = ""
+            for line in card.splitlines():
+                key, _, val = line.partition(":")
+                k = key.split(";")[0].upper()
+                if k == "FN":
+                    name = val.strip().replace("\\,", ",").replace("\\;", ";")
+                elif k == "TEL" and not number:
+                    number = val.strip()
+            if name or number:
+                self.items.append({"name": name or number, "number": number})
+        self.sort()
+
+    def sort(self):
+        self.items.sort(key=lambda c: c["name"])
+
+    def save(self):
+        os.makedirs(DATA, exist_ok=True)
+        tmp = CONTACTS + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            for c in self.items:
+                name = c["name"].replace(",", "\\,").replace(";", "\\;")
+                f.write("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:%s\r\nN:%s;;;;\r\nTEL;TYPE=CELL:%s\r\n"
+                        "END:VCARD\r\n" % (name, name, c["number"]))
+        os.replace(tmp, CONTACTS)
+
+    def name_for(self, number):
+        d = digits(number)
+        if not d:
+            return None
+        for c in self.items:
+            if digits(c["number"]) == d:
+                return c["name"]
+        return None
+
+
+# ---------------------------------------------------------------- history --
+def history_add(rec):
+    os.makedirs(DATA, exist_ok=True)
+    with open(HISTORY, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def history_load(limit=100):
+    try:
+        lines = open(HISTORY, encoding="utf-8").read().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in reversed(lines[-limit:]):
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def duration(s):
+    s = int(s)
+    return "%d:%02d" % (s // 60, s % 60) if s < 3600 else \
+        "%d:%02d:%02d" % (s // 3600, s // 60 % 60, s % 60)
+
+
+# ------------------------------------------------------------------ text --
+# English by default, Korean when the session language is Korean. The UI is
+# mostly icons; these are the few words left (placeholders, tooltips, menus).
+KO = {
+    "Phone": "전화", "Name or number": "이름이나 번호",
+    "Recent": "최근 기록", "Contacts": "연락처", "New contact": "새 연락처",
+    "Edit contact": "연락처 편집", "Name": "이름", "Number": "번호",
+    "Call": "걸기", "Answer": "받기", "Decline": "거절", "Hang up": "끊기",
+    "Speaker": "스피커", "Mute": "음소거", "Edit": "편집", "Delete": "삭제",
+    "Copy number": "번호 복사", "Add to contacts": "연락처에 추가", "Save": "저장",
+    "Missed call": "부재중 전화", "No calls yet": "통화 기록이 없습니다",
+    "No contacts yet": "연락처가 없습니다", "No match": "찾는 결과가 없습니다",
+    "Modem not ready": "모뎀이 준비되지 않았습니다", "Call failed": "전화를 걸지 못했습니다",
+    "Audio route failed": "음성 경로를 바꾸지 못했습니다", "About": "정보",
+    "Dialing": "거는 중", "Ringing": "신호 가는 중", "Incoming call": "전화 옴",
+    "In call": "통화 중", "On hold": "보류 중", "Call waiting": "대기 중인 전화",
+    "Phone calls for the Cosmo Communicator": "Cosmo Communicator용 전화 앱",
+}
+_lang = (os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES")
+         or os.environ.get("LANG") or "")
+
+
+def _(s):
+    return KO.get(s, s) if _lang.startswith("ko") else s
+
+
+def ago(ts):
+    """Compact time: 14:05 today, Mon 14:05 this week, 12/02 older."""
+    t, now = time.localtime(ts), time.time()
+    if time.strftime("%Y%j", t) == time.strftime("%Y%j"):
+        return time.strftime("%H:%M", t)
+    if now - ts < 6 * 86400:
+        return time.strftime("%a %H:%M", t)
+    return time.strftime("%m/%d", t)
+
+
+# --------------------------------------------------------------- widgets --
+def icon_button(icon, tip, classes=(), toggle=False):
+    b = (Gtk.ToggleButton if toggle else Gtk.Button)(tooltip_text=tip,
+                                                     css_classes=list(classes))
+    b.set_child(Gtk.Image(icon_name=icon))
+    return b
+
+
+def avatar(name, size=32):
+    """Round initial badge; the colour follows the name."""
+    ch = (name.strip() or "?")[0].upper()
+    if ch.isdigit() or ch in "+*#?":
+        w = Gtk.Image(icon_name="avatar-default-symbolic")
+    else:
+        w = Gtk.Label(label=ch)
+    w.set_size_request(size, size)
+    w.add_css_class("avatar")
+    w.add_css_class("av%d" % (sum(map(ord, name)) % 6))
+    w.set_valign(Gtk.Align.CENTER)
+    return w
+
+
+# -------------------------------------------------------------------- app --
+class Phone(Gtk.Application):
+    STATE_ICON = {DIALING: "call-outgoing-symbolic", RINGING_OUT: "call-outgoing-symbolic",
+                  RINGING_IN: "call-incoming-symbolic", WAITING: "call-incoming-symbolic",
+                  ACTIVE: "call-start-symbolic", HELD: "media-playback-pause-symbolic"}
+
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.contacts = Contacts()
+        self.main = None            # main window
+        self.win = None             # call window
+        self.call = None            # (path, state, number) shown
+        self.rec = None             # history record of the shown call
+        self.active_since = None
+        self.ended_at = None
+        self.voice_modem = None
+        self.busy = False
+        self.mode = "recent"        # list shown when the entry is empty
+        self.system = self.session = None
+
+    # ---------- life cycle ----------
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.system = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        for name, cb in (("show-recent", lambda *_x: (self.activate(),
+                                                       self.set_mode("recent"))),
+                         ("about", lambda *_x: self.about())):
+            act = Gio.SimpleAction.new(name, None)
+            act.connect("activate", cb)
+            self.add_action(act)
+        self.hold()                 # stay up with no window (started by the user service)
+        GLib.timeout_add(500, self.poll)
+        GLib.timeout_add(1000, self.tick)
+
+    def do_activate(self):
+        if self.win and self.call:
+            self.win.present()
+            return
+        if self.main is None:
+            self.main = self.build_main()
+        self.contacts.load()
+        self.set_mode(os.environ.get("COSMO_PHONE_TAB") or self.mode)
+        self.main.present()
+        self.entry.grab_focus()
+
+    def about(self):
+        Gtk.AboutDialog(transient_for=self.main, modal=True, program_name=APP_NAME,
+                        version=VERSION, logo_icon_name="call-start",
+                        comments=_("Phone calls for the Cosmo Communicator"),
+                        authors=["%s %s" % (AUTHOR, AUTHOR_URL)],
+                        copyright="© 2026 %s" % AUTHOR,
+                        website=WEBSITE, website_label="GitHub").present()
+
+    # ---------- ModemManager ----------
+    def poll(self):
+        fake = os.environ.get("COSMO_PHONE_FAKE")       # "state:number", layout test
+        if fake:
+            st, _x, num = fake.partition(":")
+            self.show(("/fake", int(st), num))
+            return True
+        if self.busy:
+            return True
+        self.busy = True
+        self.system.call(MM, MM_PATH, "org.freedesktop.DBus.ObjectManager",
+                         "GetManagedObjects", None, GLib.VariantType("(a{oa{sa{sv}}})"),
+                         Gio.DBusCallFlags.NONE, 2000, None, self.polled)
+        return True
+
+    def polled(self, bus, res):
+        self.busy = False
+        try:
+            objs = bus.call_finish(res).unpack()[0]
+        except GLib.Error:
+            if self.call is None:
+                return
+            objs = {}               # ModemManager gone: the call is gone too
+        # The call list lives on the modem's Voice interface; the call objects
+        # are not in the object manager, so each is read on its own.
+        best = None
+        self.voice_modem = None
+        for mpath, ifaces in objs.items():
+            if MM_VOICE not in ifaces:
+                continue
+            self.voice_modem = self.voice_modem or mpath
+            for cpath in ifaces[MM_VOICE].get("Calls", []):
+                c = self.call_props(cpath)
+                if c and c[1] in LIVE and (best is None or RANK[c[1]] < RANK[best[1]]):
+                    best = c
+                elif c and c[1] == TERMINATED:
+                    # ModemManager keeps ended calls until a client deletes
+                    # them (GNOME Calls did); the history file has them now.
+                    self.system.call(MM, mpath, MM_VOICE, "DeleteCall",
+                                     GLib.Variant("(o)", (cpath,)), None,
+                                     Gio.DBusCallFlags.NONE, 5000, None, None)
+        self.show(best)
+
+    def call_props(self, cpath):
+        try:
+            v = self.system.call_sync(MM, cpath, "org.freedesktop.DBus.Properties", "GetAll",
+                                      GLib.Variant("(s)", (MM_CALL,)),
+                                      GLib.VariantType("(a{sv})"), Gio.DBusCallFlags.NONE,
+                                      1000, None).unpack()[0]
+        except GLib.Error:
+            return None
+        return (cpath, int(v.get("State", 0)), str(v.get("Number", "")))
+
+    def mm_call(self, method, args=None):
+        if not self.call or self.call[0] == "/fake":
+            return
+
+        def done(bus, res):
+            try:
+                bus.call_finish(res)
+            except GLib.Error as e:
+                print("%s: %s" % (method, e.message), flush=True)
+                if self.win:
+                    self.flash(e.message[-50:])
+        self.system.call(MM, self.call[0], MM_CALL, method, args, None,
+                         Gio.DBusCallFlags.NONE, 10000, None, done)
+
+    def dial(self, number):
+        number = digits(number)
+        if not number:
+            return
+        if not self.voice_modem:
+            self.say(_("Modem not ready"), "dialog-warning-symbolic")
+            return
+        try:
+            path = self.system.call_sync(
+                MM, self.voice_modem, MM_VOICE, "CreateCall",
+                GLib.Variant("(a{sv})", ({"number": GLib.Variant("s", number)},)),
+                GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, 10000, None).unpack()[0]
+            self.system.call_sync(MM, path, MM_CALL, "Start", None, None,
+                                  Gio.DBusCallFlags.NONE, 30000, None)
+        except GLib.Error as e:
+            print("dial: " + e.message, flush=True)
+            self.say(_("Call failed"), "dialog-warning-symbolic")
+            return
+        if self.main:
+            self.entry.set_text("")
+
+    # ---------- CallAudio ----------
+    def callaudio(self, method, value):
+        def done(bus, res):
+            try:
+                ok = bus.call_finish(res).unpack()[0]
+            except GLib.Error as e:
+                ok = False
+                print("CallAudio %s: %s" % (method, e.message), flush=True)
+            if not ok and self.win:
+                self.flash(_("Audio route failed"))
+        self.session.call(CA, CA_PATH, CA, method, GLib.Variant("(b)", (value,)),
+                          GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE, 3000, None, done)
+
+    # ================================================== main window ========
+    def build_main(self):
+        win = Gtk.ApplicationWindow(application=self, title=_("Phone"))
+        win.set_default_size(380, 420)
+        win.connect("close-request", self.on_main_close)
+
+        hb = Gtk.HeaderBar()
+        seg = Gtk.Box(css_classes=["linked"])
+        self.mode_btns = {}
+        first = None
+        for name, icon, tip in (("recent", "document-open-recent-symbolic", _("Recent")),
+                                ("contacts", "avatar-default-symbolic", _("Contacts"))):
+            b = icon_button(icon, tip, toggle=True)
+            if first:
+                b.set_group(first)
+            first = first or b
+            b.connect("toggled", lambda w, n=name: w.get_active() and self.set_mode(n))
+            seg.append(b)
+            self.mode_btns[name] = b
+        hb.pack_start(seg)
+        hb.set_title_widget(Gtk.Box())          # no title text: the window list has it
+        menu = Gio.Menu()
+        menu.append(_("About") + " " + APP_NAME, "app.about")
+        mb = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu)
+        hb.pack_end(mb)
+        add = icon_button("contact-new-symbolic", _("New contact") + "  Ctrl+N")
+        add.connect("clicked", lambda *_x: self.edit_contact(None, self.typed_digits()))
+        hb.pack_end(add)
+        win.set_titlebar(hb)
+
+        self.entry = Gtk.SearchEntry(placeholder_text=_("Name or number"), hexpand=True)
+        self.entry.connect("search-changed", lambda *_x: self.refill())
+        self.entry.connect("activate", self.on_enter)
+        self.entry.connect("stop-search", lambda e: e.set_text(""))
+
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE,
+                                css_classes=["calllist"])
+        self.list.connect("row-activated", lambda lb, row: self.dial(row._number))
+        self.sw = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.sw.set_child(self.list)
+
+        # empty state: one dim pictogram and a short line
+        self.empty_icon = Gtk.Image(pixel_size=48, css_classes=["dim"])
+        self.empty_text = Gtk.Label(css_classes=["dim"])
+        self.empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                             valign=Gtk.Align.CENTER, vexpand=True)
+        self.empty.append(self.empty_icon)
+        self.empty.append(self.empty_text)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_main_key)
+        win.add_controller(keys)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_start=10,
+                      margin_end=10, margin_top=8, margin_bottom=10)
+        box.append(self.entry)
+        box.append(self.sw)
+        box.append(self.empty)
+        win.set_child(box)
+        return win
+
+    def on_main_close(self, *_x):
+        self.main = None
+        return False
+
+    def say(self, text, icon):
+        if self.main:
+            self.sw.set_visible(False)
+            self.empty.set_visible(True)
+            self.empty_icon.set_from_icon_name(icon)
+            self.empty_text.set_text(text)
+            GLib.timeout_add(2500, lambda: (self.refill(), False)[1])
+
+    def set_mode(self, mode):
+        if mode not in ("recent", "contacts"):
+            mode = "recent"
+        self.mode = mode
+        if self.main:
+            b = self.mode_btns[mode]
+            if not b.get_active():
+                b.set_active(True)
+            self.refill()
+
+    def typed_digits(self):
+        t = self.entry.get_text() if self.main else ""
+        return digits(t) if re.fullmatch(r"[\d\s+*#()-]+", t or "x") else ""
+
+    def on_main_key(self, ctl, keyval, code, state):
+        if state & Gdk.ModifierType.CONTROL_MASK and keyval in (Gdk.KEY_n, Gdk.KEY_N):
+            self.edit_contact(None, self.typed_digits())
+            return True
+        if keyval in (Gdk.KEY_Down, Gdk.KEY_Up):
+            rows = self.rows()
+            if rows:
+                cur = self.list.get_selected_row()
+                i = rows.index(cur) if cur in rows else -1
+                i = min(len(rows) - 1, i + 1) if keyval == Gdk.KEY_Down else max(0, i - 1)
+                self.list.select_row(rows[i])
+                ok, rect = rows[i].compute_bounds(self.list)
+                if ok:
+                    self.sw.get_vadjustment().clamp_page(rect.get_y(),
+                                                         rect.get_y() + rect.get_height())
+            return True
+        if keyval == Gdk.KEY_Menu:
+            sel = self.list.get_selected_row()
+            if sel:
+                self.row_menu(sel)
+            return True
+        return False
+
+    def rows(self):
+        out, r = [], self.list.get_first_child()
+        while r:
+            if isinstance(r, Gtk.ListBoxRow) and getattr(r, "_number", None):
+                out.append(r)
+            r = r.get_next_sibling()
+        return out
+
+    def on_enter(self, *_x):
+        sel = self.list.get_selected_row()
+        if sel is not None and getattr(sel, "_number", None):
+            self.dial(sel._number)
+            return
+        d = self.typed_digits()
+        if d:
+            self.dial(d)
+            return
+        rows = self.rows()
+        if rows:
+            self.dial(rows[0]._number)
+
+    def refill(self):
+        if self.main is None:
+            return
+        self.list.remove_all()
+        q = self.entry.get_text().strip()
+        ql, qd = q.lower(), digits(q)
+        items = []
+        if q:
+            typed = self.typed_digits()
+            if typed:
+                name = self.contacts.name_for(typed)
+                items.append({"kind": "dial", "number": typed,
+                              "title": name or pretty(typed),
+                              "sub": pretty(typed) if name else ""})
+            for c in self.contacts.items:
+                if ql in c["name"].lower() or (qd and qd in digits(c["number"])):
+                    if not (typed and digits(c["number"]) == typed):
+                        items.append(self.contact_item(c))
+            seen = {digits(i["number"]) for i in items}
+            for h in history_load():
+                n = digits(h.get("number", ""))
+                if n and n not in seen and qd and qd in n:
+                    seen.add(n)
+                    items.append(self.recent_item(h))
+            empty = ("system-search-symbolic", _("No match"))
+        elif self.mode == "contacts":
+            items = [self.contact_item(c) for c in self.contacts.items]
+            empty = ("avatar-default-symbolic", _("No contacts yet"))
+        else:
+            items = [self.recent_item(h) for h in history_load()]
+            empty = ("document-open-recent-symbolic", _("No calls yet"))
+        for it in items[:200]:
+            self.list.append(self.make_row(it))
+        self.sw.set_visible(bool(items))
+        self.empty.set_visible(not items)
+        self.empty_icon.set_from_icon_name(empty[0])
+        self.empty_text.set_text(empty[1])
+        if q and items:
+            self.list.select_row(self.list.get_row_at_index(0))
+
+    def contact_item(self, c):
+        return {"kind": "contact", "number": c["number"], "title": c["name"],
+                "sub": pretty(c["number"]), "contact": c}
+
+    def recent_item(self, h):
+        number = h.get("number", "")
+        name = self.contacts.name_for(number)
+        if h.get("dir") == "in":
+            icon = "call-incoming-symbolic" if h.get("answered") else "call-missed-symbolic"
+        else:
+            icon = "call-outgoing-symbolic"
+        meta = ago(h.get("t", 0))
+        if h.get("answered") and h.get("secs"):
+            meta += "  " + duration(h.get("secs", 0))
+        return {"kind": "recent", "number": number, "title": name or pretty(number),
+                "sub": pretty(number) if name else "", "icon": icon, "meta": meta,
+                "missed": icon == "call-missed-symbolic"}
+
+    def make_row(self, it):
+        row = Gtk.ListBoxRow()
+        row._number = it["number"]
+        row._item = it
+        box = Gtk.Box(spacing=10, margin_start=6, margin_end=2, margin_top=3, margin_bottom=3)
+        if it["kind"] == "recent":
+            ic = Gtk.Image(icon_name=it["icon"], css_classes=["diricon"])
+            if it.get("missed"):
+                ic.add_css_class("missed")
+            box.append(ic)
+        elif it["kind"] == "dial":
+            box.append(Gtk.Image(icon_name="input-dialpad-symbolic", css_classes=["diricon"]))
+        else:
+            box.append(avatar(it["title"]))
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True,
+                       valign=Gtk.Align.CENTER)
+        t = Gtk.Label(label=it["title"], xalign=0, ellipsize=3)
+        if it.get("missed"):
+            t.add_css_class("missed")
+        text.append(t)
+        if it.get("sub"):
+            text.append(Gtk.Label(label=it["sub"], xalign=0, css_classes=["dim"], ellipsize=3))
+        box.append(text)
+        if it.get("meta"):
+            box.append(Gtk.Label(label=it["meta"], css_classes=["dim", "timer"]))
+        c = icon_button("call-start-symbolic", _("Call"), ["flat", "callicon"])
+        c.connect("clicked", lambda *_x: self.dial(it["number"]))
+        c.set_valign(Gtk.Align.CENTER)
+        c.set_sensitive(bool(it["number"]))
+        box.append(c)
+        row.set_child(box)
+        # secondary click or long press: edit, add, copy, delete
+        click = Gtk.GestureClick(button=3)
+        click.connect("pressed", lambda *_x: self.row_menu(row))
+        row.add_controller(click)
+        hold = Gtk.GestureLongPress()
+        hold.connect("pressed", lambda *_x: self.row_menu(row))
+        row.add_controller(hold)
+        return row
+
+    def row_menu(self, row):
+        it = row._item
+        pop = Gtk.Popover(has_arrow=False)
+        pop.set_parent(row)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+
+        def entry(icon, label, cb, classes=()):
+            b = Gtk.Button(css_classes=["flat"] + list(classes))
+            h = Gtk.Box(spacing=8)
+            h.append(Gtk.Image(icon_name=icon))
+            h.append(Gtk.Label(label=label, xalign=0))
+            b.set_child(h)
+            b.connect("clicked", lambda *_x: (pop.popdown(), cb()))
+            box.append(b)
+        contact = it.get("contact")
+        if contact:
+            entry("document-edit-symbolic", _("Edit"),
+                  lambda: self.edit_contact(contact, contact["number"]))
+        elif it["number"] and not self.contacts.name_for(it["number"]):
+            entry("contact-new-symbolic", _("Add to contacts"),
+                  lambda: self.edit_contact(None, it["number"]))
+        if it["number"]:
+            entry("edit-copy-symbolic", _("Copy number"),
+                  lambda: row.get_clipboard().set(digits(it["number"])))
+        if contact:
+            def delete():
+                self.contacts.items.remove(contact)
+                self.contacts.save()
+                self.refill()
+            entry("user-trash-symbolic", _("Delete"), delete, ["error"])
+        pop.set_child(box)
+        pop.connect("closed", lambda p: GLib.idle_add(p.unparent))
+        pop.popup()
+
+    def edit_contact(self, contact, number):
+        parent = self.main or self.win
+        dlg = Gtk.Window(title=_("Edit contact") if contact else _("New contact"),
+                         modal=True, transient_for=parent, default_width=320, resizable=False)
+        name = Gtk.Entry(hexpand=True, placeholder_text=_("Name"),
+                         text=contact["name"] if contact else "",
+                         primary_icon_name="avatar-default-symbolic")
+        num = Gtk.Entry(hexpand=True, placeholder_text=_("Number"),
+                        input_purpose=Gtk.InputPurpose.PHONE, text=digits(number),
+                        primary_icon_name="phone-symbolic")
+        save = icon_button("object-select-symbolic", _("Save") + "  Enter",
+                           ["suggested-action"])
+        save.set_hexpand(True)
+        bar = Gtk.Box(spacing=6, margin_top=4)
+        if contact:
+            delete = icon_button("user-trash-symbolic", _("Delete"), ["destructive-action"])
+            bar.append(delete)
+
+            def on_delete(*_x):
+                self.contacts.items.remove(contact)
+                self.contacts.save()
+                self.refill()
+                dlg.destroy()
+            delete.connect("clicked", on_delete)
+        bar.append(save)
+
+        def on_save(*_x):
+            n, d = name.get_text().strip(), digits(num.get_text())
+            if not d:
+                num.grab_focus()
+                return
+            if contact:
+                contact["name"], contact["number"] = n or d, d
+            else:
+                self.contacts.items.append({"name": n or d, "number": d})
+            self.contacts.sort()
+            self.contacts.save()
+            self.refill()
+            dlg.destroy()
+        save.connect("clicked", on_save)
+        name.connect("activate", lambda *_x: num.grab_focus())
+        num.connect("activate", on_save)
+        esc = Gtk.EventControllerKey()
+        esc.connect("key-pressed", lambda c, k, *_x: k == Gdk.KEY_Escape and
+                    (dlg.destroy() or True))
+        dlg.add_controller(esc)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_start=12,
+                      margin_end=12, margin_top=12, margin_bottom=12)
+        box.append(name)
+        box.append(num)
+        box.append(bar)
+        dlg.set_child(box)
+        dlg.present()
+        name.grab_focus()
+
+    # ================================================== call window ========
+    def build_call(self):
+        # The title is what the KWin rule matches (keep above, no focus
+        # stealing prevention); the card itself has no title bar.
+        win = Gtk.ApplicationWindow(application=self, title=CALL_TITLE)
+        win.set_default_size(300, -1)
+        win.set_resizable(False)
+        win.set_decorated(False)
+        win.add_css_class("callcard")
+
+        top = Gtk.Box(spacing=6)
+        self.state_icon = Gtk.Image(css_classes=["dim"])
+        self.timer = Gtk.Label(xalign=1, hexpand=True, css_classes=["dim", "timer"])
+        top.append(self.state_icon)
+        top.append(self.timer)
+
+        self.av_slot = Gtk.Box(valign=Gtk.Align.CENTER)
+        names = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER,
+                        hexpand=True)
+        self.who = Gtk.Label(xalign=0, css_classes=["callname"], ellipsize=3,
+                             max_width_chars=18)
+        self.subnum = Gtk.Label(xalign=0, css_classes=["dim"])
+        names.append(self.who)
+        names.append(self.subnum)
+        mid = Gtk.Box(spacing=12, margin_top=6, margin_bottom=12)
+        mid.append(self.av_slot)
+        mid.append(names)
+
+        self.dtmf = Gtk.Label(xalign=0, css_classes=["dim", "timer"], visible=False)
+        self.note = Gtk.Label(xalign=0, css_classes=["note"], wrap=True, max_width_chars=30,
+                              visible=False)
+
+        self.ring_box = Gtk.Box(spacing=8, homogeneous=True)
+        self.reject = icon_button("call-stop-symbolic", _("Decline") + "  Esc",
+                                  ["callbtn", "hangup"])
+        self.reject.connect("clicked", lambda *_x: self.mm_call("Hangup"))
+        self.accept = icon_button("call-start-symbolic", _("Answer") + "  Enter",
+                                  ["callbtn", "answer"])
+        self.accept.connect("clicked", lambda *_x: self.mm_call("Accept"))
+        self.ring_box.append(self.reject)
+        self.ring_box.append(self.accept)
+
+        self.talk_box = Gtk.Box(spacing=8, homogeneous=True)
+        self.speaker = icon_button("audio-speakers-symbolic", _("Speaker"), ["callbtn"],
+                                   toggle=True)
+        self.speaker.connect("toggled", self.on_speaker)
+        self.mute = icon_button("microphone-sensitivity-muted-symbolic", _("Mute"),
+                                ["callbtn"], toggle=True)
+        self.mute.connect("toggled", self.on_mute)
+        self.hangup = icon_button("call-stop-symbolic", _("Hang up") + "  Esc Esc",
+                                  ["callbtn", "hangup"])
+        self.hangup.connect("clicked", lambda *_x: self.mm_call("Hangup"))
+        for w in (self.speaker, self.mute, self.hangup):
+            self.talk_box.append(w)
+        # No focus on the call buttons: Enter must answer, not press whichever
+        # button holds the focus; the window's key handler takes keys first.
+        for w in (self.reject, self.accept, self.speaker, self.mute, self.hangup):
+            w.set_focusable(False)
+            w.set_focus_on_click(False)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_start=14,
+                       margin_end=14, margin_top=10, margin_bottom=14)
+        for w in (top, mid, self.dtmf, self.note, self.ring_box, self.talk_box):
+            body.append(w)
+        handle = Gtk.WindowHandle()             # drag the card anywhere
+        handle.set_child(body)
+        win.set_child(handle)
+
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_call_key)
+        win.add_controller(keys)
+        win.connect("close-request", self.on_call_close)
+        return win
+
+    def flash(self, text):
+        self.note.set_text(text)
+        self.note.set_visible(True)
+
+    def on_call_key(self, ctl, keyval, code, state):
+        if not self.call:
+            return False
+        ringing = self.call[1] in (RINGING_IN, WAITING)
+        if ringing and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.mm_call("Accept")
+            return True
+        if ringing and keyval == Gdk.KEY_Escape:
+            self.mm_call("Hangup")
+            return True
+        if not ringing and keyval == Gdk.KEY_Escape:
+            # Escape twice within one second hangs up; the first press only
+            # arms it (the hang-up button pulses), so a stray key does not
+            # end a call.
+            now = time.monotonic()
+            if now - getattr(self, "_esc_at", 0) < 1:
+                self._esc_at = 0
+                self.hangup.remove_css_class("armed")
+                self.mm_call("Hangup")
+            else:
+                self._esc_at = now
+                self.hangup.add_css_class("armed")
+                GLib.timeout_add(1000, lambda: (self.win and
+                                                self.hangup.remove_css_class("armed"), False)[1])
+            return True
+        ch = chr(Gdk.keyval_to_unicode(keyval) or 0)
+        if not ringing and ch and ch in "0123456789*#":
+            self.dtmf.set_text((self.dtmf.get_text() + ch)[-20:])
+            self.dtmf.set_visible(True)
+            self.mm_call("SendDtmf", GLib.Variant("(s)", (ch,)))
+            return True
+        return False
+
+    def on_call_close(self, *_x):
+        self.win = None             # comes back with the next call
+        return False
+
+    def on_speaker(self, b):
+        if not getattr(self, "_sync", False):
+            self.callaudio("EnableSpeaker", b.get_active())
+
+    def on_mute(self, b):
+        if not getattr(self, "_sync", False):
+            self.callaudio("MuteMic", b.get_active())
+
+    # ---------- call state ----------
+    def show(self, best):
+        if best is None:
+            if self.call is not None:
+                self.finish_record()
+                self.call = None
+                self.ended_at = time.monotonic()
+                if self.win:
+                    self.state_icon.set_from_icon_name("call-stop-symbolic")
+                    self.ring_box.set_sensitive(False)
+                    self.talk_box.set_sensitive(False)
+            if self.win and self.ended_at and time.monotonic() - self.ended_at > 2:
+                self.win.destroy()
+                self.win = None
+                self.ended_at = None
+                if self.main:
+                    self.refill()
+            return
+        path, state, number = best
+        if self.call is None or self.call[0] != path:
+            if self.call is not None:
+                self.finish_record()
+            self.rec = {"t": time.time(), "number": digits(number),
+                        "dir": "in" if state in (RINGING_IN, WAITING) else "out",
+                        "answered": False}
+            self.active_since = None
+            self.ended_at = None
+            if self.win is None:
+                self.win = self.build_call()
+            self._sync = True
+            self.speaker.set_active(False)
+            self.mute.set_active(False)
+            self._sync = False
+            self.dtmf.set_text("")
+            self.dtmf.set_visible(False)
+            self.note.set_visible(False)
+            self.ring_box.set_sensitive(True)
+            self.talk_box.set_sensitive(True)
+            name = self.contacts.name_for(number)
+            while (c := self.av_slot.get_first_child()):
+                self.av_slot.remove(c)
+            self.av_slot.append(avatar(name or number or "?", 44))
+            self.win.present()
+        if state == ACTIVE and self.active_since is None:
+            self.active_since = time.monotonic()
+            self.rec["answered"] = True
+        if number and not self.rec["number"]:
+            self.rec["number"] = digits(number)
+        self.call = best
+        name = self.contacts.name_for(number)
+        self.state_icon.set_from_icon_name(self.STATE_ICON.get(state, "phone-symbolic"))
+        self.state_icon.set_tooltip_text(_(STATUS.get(state, "")))
+        self.who.set_text(name or pretty(number))
+        self.subnum.set_text(pretty(number) if name else "")
+        self.subnum.set_visible(bool(name))
+        ringing = state in (RINGING_IN, WAITING)
+        self.ring_box.set_visible(ringing)
+        self.talk_box.set_visible(not ringing)
+        self.tick()
+
+    def finish_record(self):
+        rec, self.rec = self.rec, None
+        if not rec or os.environ.get("COSMO_PHONE_FAKE"):
+            return
+        rec["secs"] = int(time.monotonic() - self.active_since) if self.active_since else 0
+        history_add(rec)
+        if rec["dir"] == "in" and not rec["answered"]:
+            n = Gio.Notification.new(_("Missed call"))
+            who = self.contacts.name_for(rec["number"])
+            n.set_body("%s  %s" % (who or pretty(rec["number"]), ago(rec["t"])))
+            n.set_icon(Gio.ThemedIcon.new("call-missed-symbolic"))
+            n.set_priority(Gio.NotificationPriority.HIGH)
+            n.set_default_action("app.show-recent")
+            self.send_notification("missed-%d" % int(rec["t"]), n)
+
+    def tick(self):
+        if self.win and self.active_since is not None and self.call:
+            self.timer.set_text(duration(time.monotonic() - self.active_since))
+        elif self.win and self.call:
+            self.timer.set_text("")
+        return True
+
+
+if __name__ == "__main__":
+    sys.exit(Phone().run(sys.argv))

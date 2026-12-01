@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Phone
+Name[ko]=전화
+GenericName=Phone
+Comment=Calls, recent calls and contacts
+Comment[ko]=전화 걸기, 최근 기록, 연락처
+Exec=/usr/local/bin/cosmo-phone
+Icon=call-start
+Terminal=false
+Categories=Utility;Telephony;
+Keywords=phone;call;dial;contacts;전화;통화;연락처;
+StartupNotify=false
+X-GNOME-UsesNotifications=true

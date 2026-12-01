@@ -1,0 +1,5 @@
+# cosmo-voice settings (systemctl restart cosmo-voice after a change)
+# COSMO_VOICE_OUTPUT=speaker        # or earpiece; default: earpiece when the driver has it
+# COSMO_VOICE_HANDSET_VOLUME=14     # 0-18 (8 = -2 dB, 18 = +8 dB)
+# COSMO_VOICE_RATE=8000             # 16000/32000 need the fixed snd-soc-mt8183-afe
+# COSMO_VOICE_MIC_FLIP=auto         # 1 on, 0 off, auto: on when the Secondary Mic pin exists
