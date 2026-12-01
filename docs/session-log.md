@@ -4619,3 +4619,52 @@ Image T1:
   password; a retry run as the profile owner from the service was refused
   by polkit ("Not authorized to control networking"). Fix: retry only when
   the password is stored system-wide (psk-flags 0).
+
+## 2026-11-30: modem (MD1) bring-up, experimental, out of tree
+
+Not part of the kernel delta: out-of-tree module (now modem/cosmo-md1/),
+test DTB mt6771-cosmo-communicator-ssd2092-stockdtbo-md1
+(branch lte-md1). Lab notebook with every register value and log:
+../device-info/lte-stage0/NOTES.md. Calibration partitions were backed up
+cold in two places first and were never mounted or written; the modem was
+served a COPY of its NVRAM directories by a sandboxed userspace daemon.
+
+Reached on the SSD2092 unit in one day: MD1 MTCMOS on/off, MD PLL, modem
+released, HS1, runtime data, RPC answers, NVRAM over /dev/ccci_fs, HS2
+(MD READY), AT port (ATI MOLY.LR12A.R3.MP.V145.3, valid IMEI, CFUN 0),
+CLDMA started with a raw-IP net device ccmni0 (radio off, no traffic yet).
+Later the same day, with an LG U+ SIM: SoC AUXADC enabled in the test DTB
+and its raw values given to the modem; registration on LTE (needs the
+initial attach APN set before CFUN=1), a default bearer, and IP traffic
+over ccmni0: ping 10/10 at about 90 ms, 5 MB download at 21 Mbit/s, no
+CLDMA errors. Still experimental: hand-loaded module, staged by scripts,
+no suspend handling, no error recovery, IPv4 only.
+
+## 2026-12-01 to 12-02: calls, SMS/MMS, modem across sleep, phone app
+
+Still out of tree and not in the images; now collected in this repository:
+`modem/` (driver, ModemManager plugin, ccci-fsd), `rootfs/` (services and
+the phone app) and the sound delta for the modem speech path. Overview and
+install: `modem/README.md`. Lab notebook: ../device-info/lte-stage0/NOTES.md.
+
+With a KT SIM on the SSD2092 unit:
+- SMS and MMS both ways (`+CSMS=0`; mmsd-tng patched to send national
+  numbers without spaces, not in this repo).
+- Calls both ways with the earpiece (MT6358 RCV + GPIO108; GPIO107 picks
+  the end, following the BMI160) or the loudspeaker; speech control over
+  `/dev/ccci_aud`; PCM2 at 8 kHz (the mainline PCM2 rate field fix lets 16
+  and 32 kHz program correctly, not used yet).
+- Calls on the cover display; the silver key answers.
+- Modem kept running across deep sleep: CLDMA register restore in
+  resume_noirq, ModemManager `--test-no-suspend-resume`, ccci-fsd EINTR
+  retry, plugin skips `+EBOOT=0`/`+EFUN=0` on a running modem. An incoming
+  call wakes the system (lid closed) and is answered on the cover.
+- GNOME Calls replaced by cosmo-phone (its portrait call view does not fit
+  960x480 logical at scale 2.25) and cosmo-callaudio.
+- Fixes found on the way: ringtone left the codec back end at 48 kHz
+  (silent earpiece; PipeWire sinks are now suspended during calls);
+  `+CIEV: 5, 1` in the `ATA` reply failed early accepts; the bearer moves to
+  CCMNI indexes up to at least 15 (driver table now 21); ended calls must be
+  deleted from ModemManager.
+Open: secondary mic when held upside down, early wakes (R12 0x100/0x101),
+battery cost of keeping the modem up, VoLTE.

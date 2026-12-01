@@ -26,8 +26,12 @@ read [docs/install.md](docs/install.md) before flashing, and see
 [docs/beta-testing.md](docs/beta-testing.md) for what to test and how to
 report problems.
 
-**No mobile functionality.** Calls, SMS, mobile data and the SIM slot
-do not work yet; use Wi-Fi. GPS and the rear camera do not work either.
+**Mobile: experimental, not in the images.** On one unit with a KT
+(Korea) SIM, an out-of-tree modem driver and user-space services give LTE
+data, SMS, MMS and voice calls (earpiece or loudspeaker, also while the
+system sleeps); see [modem/README.md](modem/README.md). Other networks are
+untested, and networks that need VoLTE have no voice. GPS and the rear
+camera do not work.
 
 **Working**
 - Boot, display, GPU (panfrost, Mesa 26.1 from Debian backports, GLES 3.1),
@@ -55,7 +59,8 @@ do not work yet; use Wi-Fi. GPS and the rear camera do not work either.
 - The bootloader shows its orange-state warning at every boot.
 
 **Not supported yet**
-- Modem: phone calls, SMS, mobile data, SIM card
+- Modem in the release images (it is an experimental add-on, see above);
+  VoLTE
 - GPS
 - Rear camera
 - Screen rotation (the motion, light and compass sensors have drivers, but
