@@ -1,0 +1,796 @@
+#!/usr/bin/env python3
+"""cosmo-voice: circuit-switched call audio for the Cosmo Communicator modem
+(MT6771, MD generation 6293) on mainline Linux.
+
+What the Android audio HAL does, redone from SPEECH-PROTOCOL.md:
+  - keep /dev/ccci_aud (CCCI ch 4 in, ch 5 out) open and answer the modem's
+    notifications (MD alive 0xAFA0 -> 0x2FA0, ...);
+  - when ModemManager has a call that needs audio (dialing, ringing out,
+    active or held; an incoming call only once it is answered): set the codec
+    for a call (speaker, built-in mic), switch on the AFE routes ADDA <-> PCM 2,
+    open the hostless speech PCM in both directions (no data is ever moved),
+    then send SPH_ON (0x2F20, payload type 25, 128-byte sph_info_t, 8 kHz by
+    default, no speech parameters) and wait for 0xAF20;
+  - when no such call is left: SPH_OFF (0x2F21), wait for 0xAF21, close the
+    PCMs, switch the PCM 2 routes off.
+Call states come from ModemManager over D-Bus (Modem.Voice "Calls", Call
+"State"), polled every half second.
+
+Usage (root):
+  cosmo-voice serve           daemon (systemd unit cosmo-voice.service)
+  cosmo-voice off-test        send SPH_OFF only and show the answer (first test
+                              on a fresh modem, a mailbox cannot crash it)
+  cosmo-voice on-test [sec]   during a call that is already active: routes,
+                              PCMs and SPH_ON, wait [sec] (default 20), SPH_OFF
+  cosmo-voice listen [sec]    only print what the modem sends on ch 4
+
+Environment: COSMO_VOICE_PCM (default "hw:CARD=cosmo,DEV=7", the
+Hostless_Speech FE of mt6771-cosmo), COSMO_VOICE_CARD for amixer (default
+"cosmo"), COSMO_VOICE_RATE (default 8000), COSMO_VOICE_DRY=1 to print the
+messages instead of writing them.
+
+Nothing here touches calibration partitions, the SIM or the network.
+"""
+import ctypes
+import os
+import re
+import select
+import struct
+import subprocess
+import sys
+import time
+
+DEV = "/dev/ccci_aud"
+PCM_NAME = os.environ.get("COSMO_VOICE_PCM", "hw:CARD=cosmo,DEV=7")
+CARD = os.environ.get("COSMO_VOICE_CARD", "cosmo")
+DRY = os.environ.get("COSMO_VOICE_DRY") == "1"
+
+# sph_info_t.sample_rate_enum: 0 8k, 1 16k, 2 32k, 3 48k. Default 8 kHz:
+# mainline mt8183 AFE writes the general rate code (8k 0, 16k 4, 32k 8,
+# 48k 10) into the 2-bit PCM2_MODE field (mt8183-dai-pcm.c hw_params), so
+# PCM 2 only really runs at 8 kHz until that is fixed. COSMO_VOICE_RATE
+# overrides (8000, 16000, 32000, 48000).
+RATE = int(os.environ.get("COSMO_VOICE_RATE", "8000"))
+RATE_ENUM = {8000: 0, 16000: 1, 32000: 2, 48000: 3}[RATE]
+CH_TX = 5                           # CCCI_PCM_TX (the kernel forces it anyway)
+
+SPH_ON, SPH_OFF, SPH_DEV_CHANGE = 0x2F20, 0x2F21, 0x2F2B
+SPH_INFO_TYPE = 25
+APP_NORMAL = 0
+
+# modem notification -> answer (SPEECH-PROTOCOL.md 2.1; EM_DATA_REQUEST is
+# answered at most every 10 s, as the q25 prior art does)
+ACKS = {0xAFA0: 0x2FA0, 0xAF70: 0x2F70, 0xAF75: 0x2F75, 0xAF78: 0x2F78, 0xAF90: 0x2F90}
+NAMES = {0xAFA0: "MD alive", 0xAF70: "EM data request", 0xAF75: "network status",
+         0xAF78: "EPOF", 0xAF90: "network codec info", 0xAF20: "SPH_ON ack",
+         0xAF21: "SPH_OFF ack", 0xAF2B: "DEV_CHANGE ack", 0xAF02: "UL mute ack",
+         0xAF03: "DL mute ack"}
+
+# AFE routes for a call (mt8183 AFE mixer names; uplink ADDA_UL -> PCM 2,
+# downlink PCM 2 -> ADDA_DL both channels)
+ROUTES = ["ADDA_DL_CH1 PCM_2_CAP_CH1", "ADDA_DL_CH2 PCM_2_CAP_CH1",
+          "PCM_2_PB_CH1 ADDA_UL_CH1", "PCM_2_PB_CH2 ADDA_UL_CH2"]
+
+# Codec for a call. Output: the handset earpiece (MT6358 RCV, needs the
+# "Earpiece" pin of mt6771-cosmo with the Receiver route) when the machine
+# driver has it, else the loudspeaker (the AW8738 amps hang off the HP
+# outputs, as in the HiFi UCM verb). COSMO_VOICE_OUTPUT=speaker|earpiece
+# forces one. Input: the built-in mic (AIN0). After the call the earpiece is
+# switched off again; the rest are the HiFi defaults anyway.
+MIC_CODEC = [("Mic Type Mux", "ACC"), ("PGA L Mux", "AIN0"), ("PGA R Mux", "AIN0"),
+             ("ADC L Mux", "Left Preamplifier"), ("ADC R Mux", "Right Preamplifier"),
+             ("PGA Volume", "4,4"), ("Built-in Mic Switch", "on")]
+SPEAKER_CODEC = [("HPL Mux", "Audio Playback"), ("HPR Mux", "Audio Playback"),
+                 ("Headphone Volume", "8,8"), ("Speaker Switch", "on")]
+EARPIECE_CODEC = [("Speaker Switch", "off"), ("RCV Mux", "Voice Playback"),
+                  ("Handset Volume", os.environ.get("COSMO_VOICE_HANDSET_VOLUME", "14")),
+                  ("Earpiece Switch", "on")]
+EARPIECE_OFF = [("Earpiece Switch", "off"), ("RCV Mux", "Open"), ("Speaker Switch", "on")]
+
+# ModemManager call states (MMCallState) that need the speech path
+MM_CALL_DIALING, MM_CALL_RINGING_OUT, MM_CALL_ACTIVE, MM_CALL_HELD = 1, 2, 4, 5
+AUDIO_STATES = {MM_CALL_DIALING, MM_CALL_RINGING_OUT, MM_CALL_ACTIVE, MM_CALL_HELD}
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+# ---------------------------------------------------------------- messages
+
+def mailbox(msg_id, p16=0, p32=0):
+    """16 bytes: data[0] 0xFFFFFFFF, data[1] id<<16 | p16, channel, seq, reserved = p32"""
+    return struct.pack("<IIHHI", 0xFFFFFFFF, (msg_id << 16) | (p16 & 0xFFFF), CH_TX, 0, p32)
+
+
+def payload(msg_id, data_type, data):
+    """16 + 6 + N bytes: data[0] 0, data[1] N+6, channel, seq, reserved id<<16 | N+6,
+    then u16 0xA2A2, u16 type, u16 N, data"""
+    n = len(data)
+    if n > 3434:
+        raise ValueError("speech payload too long")
+    return (struct.pack("<IIHHI", 0, n + 6, CH_TX, 0, (msg_id << 16) | (n + 6))
+            + struct.pack("<HHH", 0xA2A2, data_type, n) + bytes(data))
+
+
+def sph_info(application=APP_NORMAL):
+    """sph_info_t, 128 bytes; no speech parameters (param path 0, valid 0)"""
+    b = bytearray(128)
+    b[0] = application
+    b[2] = RATE_ENUM
+    return b
+
+
+def parse(pkt):
+    """-> (msg_id, p16, p32, kind) for a packet read from /dev/ccci_aud"""
+    if len(pkt) < 16:
+        return None
+    d0, d1, ch, seq, res = struct.unpack_from("<IIHHI", pkt)
+    if d0 == 0xFFFFFFFF:
+        return d1 >> 16, d1 & 0xFFFF, res, "mailbox"
+    return res >> 16, res & 0xFFFF, len(pkt) - 16, "payload"
+
+
+class Speech:
+    def __init__(self):
+        self.fd = None
+        self.last_em_ack = 0.0
+
+    def open(self):
+        self.fd = os.open(DEV, os.O_RDWR | os.O_NONBLOCK)
+        log("opened", DEV)
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def send(self, pkt, what):
+        if DRY:
+            log("DRY", what, pkt.hex())
+            return
+        n = os.write(self.fd, pkt)
+        log("sent", what, "(%d bytes)" % n)
+
+    def handle(self, pkt):
+        m = parse(pkt)
+        if m is None:
+            log("short packet", pkt.hex())
+            return None
+        mid, p16, p32, kind = m
+        log("modem: 0x%04X %s (%s, p16 0x%04x, p32 0x%x)" % (mid, NAMES.get(mid, "?"), kind, p16, p32))
+        ack = ACKS.get(mid)
+        if ack is not None:
+            if mid == 0xAF70:
+                if time.time() - self.last_em_ack < 10:
+                    return mid
+                self.last_em_ack = time.time()
+            self.send(mailbox(ack), "ack 0x%04X" % ack)
+        return mid
+
+    def pump(self, timeout, want=None):
+        """read for up to timeout seconds; return True as soon as `want` arrives"""
+        end = time.time() + timeout
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return False
+            r, _, _ = select.select([self.fd], [], [], left)
+            if not r:
+                return False
+            try:
+                pkt = os.read(self.fd, 4096)
+            except BlockingIOError:
+                continue
+            if not pkt:
+                raise OSError("ccci_aud closed")
+            if self.handle(pkt) == want and want is not None:
+                return True
+
+    def on(self, application=APP_NORMAL):
+        self.send(payload(SPH_ON, SPH_INFO_TYPE, sph_info(application)), "SPH_ON")
+        ok = DRY or self.pump(3, 0xAF20)
+        log("SPH_ON", "acknowledged" if ok else "NOT acknowledged within 3 s")
+        return ok
+
+    def off(self):
+        self.send(mailbox(SPH_OFF), "SPH_OFF")
+        ok = DRY or self.pump(3, 0xAF21)
+        log("SPH_OFF", "acknowledged" if ok else "NOT acknowledged within 3 s")
+        return ok
+
+
+# ---------------------------------------------------------------- AFE side
+
+def cset(name, value):
+    r = subprocess.run(["amixer", "-q", "-c", CARD, "cset", "name=" + name, value],
+                       capture_output=True, text=True)
+    if r.returncode:
+        log("amixer %s = %s failed: %s" % (name, value, r.stderr.strip()))
+
+
+# The earpiece also needs GPIO108 (stock dtbo headphone_en) high: the stock
+# codec driver raises it in Voice_Amp_Change and drops it when the earpiece
+# turns off (docs/audio-stock.md "Headphone GPIOs"). Without it the receiver
+# amp runs but nothing is heard (2026-12-01). Held while the call lasts.
+EARPIECE_GPIO = int(os.environ.get("COSMO_VOICE_EARPIECE_GPIO", "108"))
+# GPIO107 (stock headphone_cs) picks the end the receiver sound comes out of:
+# high = Enter-key end, low = Esc/camera end (2026-12-01, during a call). With
+# the lid closed and the Cosmo held as a phone the Enter end is at the top.
+# The BMI160 x axis tells which end is up: x < -8000 Enter end up, x > 8000
+# Esc end up (raw, about -/+15700 when upright); in between keep the last end.
+EAR_END_GPIO = int(os.environ.get("COSMO_VOICE_EAR_END_GPIO", "107"))
+ACCEL = os.environ.get("COSMO_VOICE_ACCEL", "")
+ACCEL_FLIP = 8000
+# The mic follows the ear end as in the stock HAL (builtin_Mic_Mic1 = AIN0,
+# builtin_Mic_Mic1_Inverse = AIN2): AIN0 sits at the Esc end, so with the Esc
+# end up (mouth at the Enter end) AIN2 would be used. Off by default: in a
+# real call AIN2 picked up nothing at all (2026-12-01; needs more than the
+# PGA mux, not found yet). COSMO_VOICE_MIC_FLIP=1 turns the switch on.
+# AIN1 and AIN2 were silent because the card is fully routed and nothing sat
+# behind them: selecting them powered the ADC down. mt6771-cosmo now has a
+# "Secondary Mic" pin on AIN2; the switch is on when that control exists.
+MIC_FLIP = os.environ.get("COSMO_VOICE_MIC_FLIP", "auto")
+INVERSE_MIC = os.environ.get("COSMO_VOICE_INVERSE_MIC", "AIN2")
+
+
+def set_mic(enter_end_up):
+    flip = MIC_FLIP == "1" or (MIC_FLIP == "auto" and has_control("Secondary Mic Switch"))
+    ain = "AIN0" if (enter_end_up or not flip) else INVERSE_MIC
+    cset("PGA L Mux", ain)
+    cset("PGA R Mux", ain)
+    return ain
+_earpiece_line = None
+_ear_end_high = True
+_ear_votes = 0
+
+
+def accel_x():
+    global ACCEL
+    try:
+        if not ACCEL:
+            for d in sorted(os.listdir("/sys/bus/iio/devices")):
+                base = "/sys/bus/iio/devices/" + d
+                if os.path.exists(base + "/in_accel_x_raw"):
+                    ACCEL = base
+                    break
+        with open(ACCEL + "/in_accel_x_raw") as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return None
+
+
+def ear_end_follow():
+    """Called about twice a second during an earpiece call."""
+    global _ear_end_high, _ear_votes
+    if _earpiece_line is None:
+        return
+    x = accel_x()
+    if x is None:
+        return
+    want = True if x < -ACCEL_FLIP else False if x > ACCEL_FLIP else _ear_end_high
+    if want == _ear_end_high:
+        _ear_votes = 0
+        return
+    _ear_votes += 1
+    if _ear_votes < 2:                  # same answer twice: about one second
+        return
+    _ear_votes = 0
+    _ear_end_high = want
+    try:
+        from gpiod.line import Value
+        _earpiece_line.set_value(EAR_END_GPIO, Value.ACTIVE if want else Value.INACTIVE)
+        log("earpiece end:", "Enter key end" if want else "Esc end", "mic", set_mic(want))
+    except Exception as e:
+        log("earpiece end GPIO%d: %s" % (EAR_END_GPIO, e))
+
+
+def earpiece_gpio(on):
+    global _earpiece_line
+    try:
+        import gpiod
+        from gpiod.line import Direction, Value
+        if on and _earpiece_line is None:
+            global _ear_end_high, _ear_votes
+            x = accel_x()
+            _ear_end_high = not (x is not None and x > ACCEL_FLIP)
+            _ear_votes = 0
+            _earpiece_line = gpiod.request_lines(
+                "/dev/gpiochip0", consumer="cosmo-voice earpiece",
+                config={EARPIECE_GPIO: gpiod.LineSettings(direction=Direction.OUTPUT,
+                                                          output_value=Value.ACTIVE),
+                        EAR_END_GPIO: gpiod.LineSettings(
+                            direction=Direction.OUTPUT,
+                            output_value=Value.ACTIVE if _ear_end_high else Value.INACTIVE)})
+            log("earpiece enable GPIO%d high, %s end, mic %s" % (
+                EARPIECE_GPIO, "Enter key" if _ear_end_high else "Esc", set_mic(_ear_end_high)))
+        elif not on and _earpiece_line is not None:
+            _earpiece_line.set_values({EARPIECE_GPIO: Value.INACTIVE, EAR_END_GPIO: Value.INACTIVE})
+            _earpiece_line.release()
+            _earpiece_line = None
+            log("earpiece enable GPIO%d low" % EARPIECE_GPIO)
+            set_mic(True)               # back to the HiFi mic (AIN0)
+    except Exception as e:
+        log("earpiece GPIO%d: %s" % (EARPIECE_GPIO, e))
+
+
+def has_control(name):
+    r = subprocess.run(["amixer", "-c", CARD, "cget", "name=" + name],
+                       capture_output=True, text=True)
+    return r.returncode == 0
+
+
+_speaker_override = None     # set from the call app (CallAudio EnableSpeaker)
+_mic_muted = False
+
+
+def output():
+    if _speaker_override is not None:
+        return "speaker" if _speaker_override else "earpiece"
+    want = os.environ.get("COSMO_VOICE_OUTPUT", "")
+    if want in ("speaker", "earpiece"):
+        return want
+    return "earpiece" if has_control("Earpiece Switch") else "speaker"
+
+
+def mixer(on):
+    if on:
+        out = output()
+        log("call output:", out)
+        for name, value in MIC_CODEC + (EARPIECE_CODEC if out == "earpiece" else SPEAKER_CODEC):
+            cset(name, value)
+        if out == "earpiece":
+            earpiece_gpio(True)
+    for name in ROUTES:
+        cset(name, "on" if on else "off")
+    if not on:
+        earpiece_gpio(False)
+        if has_control("Earpiece Switch"):
+            for name, value in EARPIECE_OFF:
+                cset(name, value)
+
+
+UPLINK_ROUTES = ["PCM_2_PB_CH1 ADDA_UL_CH1", "PCM_2_PB_CH2 ADDA_UL_CH2"]
+
+
+def switch_output(out):
+    """Move a running call between earpiece and loudspeaker."""
+    log("call output now:", out)
+    if out == "speaker":
+        earpiece_gpio(False)
+        if has_control("Earpiece Switch"):
+            for name, value in EARPIECE_OFF:
+                cset(name, value)
+        for name, value in SPEAKER_CODEC:
+            cset(name, value)
+    else:
+        cset("Speaker Switch", "off")
+        for name, value in EARPIECE_CODEC:
+            cset(name, value)
+        earpiece_gpio(True)
+
+
+def mute_mic(mute):
+    """Cut (or restore) the mic to the modem: the AFE uplink routes."""
+    log("mic to the modem:", "muted" if mute else "on")
+    for name in UPLINK_ROUTES:
+        cset(name, "off" if mute else "on")
+
+
+# Control socket for the session's CallAudio stand-in (cosmo-callaudio):
+# datagrams "speaker 0|1", "mute 0|1", "reset". Group audio may write.
+CTL_SOCK = "/run/cosmo-voice/ctl.sock"
+
+
+def open_ctl():
+    import grp
+    import socket
+    try:
+        os.makedirs(os.path.dirname(CTL_SOCK), exist_ok=True)
+        os.chmod(os.path.dirname(CTL_SOCK), 0o755)
+        if os.path.exists(CTL_SOCK):
+            os.unlink(CTL_SOCK)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        s.bind(CTL_SOCK)
+        s.setblocking(False)
+        try:
+            os.chown(CTL_SOCK, 0, grp.getgrnam("audio").gr_gid)
+        except KeyError:
+            pass
+        os.chmod(CTL_SOCK, 0o660)
+        return s
+    except OSError as e:
+        log("control socket %s: %s" % (CTL_SOCK, e))
+        return None
+
+
+def handle_ctl(ctl, talking):
+    """Apply queued requests; returns nothing. Settings outside a call are
+    kept for the next call only until the call app resets them."""
+    global _speaker_override, _mic_muted
+    if ctl is None:
+        return
+    while True:
+        try:
+            msg = ctl.recv(64).decode("ascii", "replace").split()
+        except (BlockingIOError, OSError):
+            return
+        if not msg:
+            continue
+        if msg[0] == "speaker" and len(msg) > 1:
+            want = msg[1] == "1"
+            if want != (output() == "speaker"):
+                _speaker_override = want
+                if talking:
+                    switch_output(output())
+            else:
+                _speaker_override = want
+        elif msg[0] == "mute" and len(msg) > 1:
+            want = msg[1] == "1"
+            if want != _mic_muted:
+                _mic_muted = want
+                if talking:
+                    mute_mic(want)
+        elif msg[0] == "reset":
+            _speaker_override, _mic_muted = None, False
+        else:
+            log("control: unknown request", " ".join(msg))
+
+
+def handle_ctl_reset():
+    """Each call starts on the default output with the mic on."""
+    global _speaker_override, _mic_muted
+    _speaker_override, _mic_muted = None, False
+
+
+class HostlessPcm:
+    """Open the speech FE in both directions and start it without moving data,
+    as the HAL does with tinyalsa (pcm_open + pcm_start)."""
+    SND_PCM_STREAM_PLAYBACK, SND_PCM_STREAM_CAPTURE = 0, 1
+    SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED = 2, 3
+
+    def __init__(self):
+        self.lib = ctypes.CDLL("libasound.so.2")
+        self.lib.snd_strerror.restype = ctypes.c_char_p
+        self.handles = []
+
+    def _err(self, rc):
+        return self.lib.snd_strerror(rc).decode()
+
+    def open(self):
+        for stream in (self.SND_PCM_STREAM_PLAYBACK, self.SND_PCM_STREAM_CAPTURE):
+            h = ctypes.c_void_p()
+            rc = self.lib.snd_pcm_open(ctypes.byref(h), PCM_NAME.encode(), stream, 0)
+            if rc < 0:
+                log("pcm open %s %s: %s" % (PCM_NAME, stream, self._err(rc)))
+                continue
+            rc = self.lib.snd_pcm_set_params(h, self.SND_PCM_FORMAT_S16_LE,
+                                             self.SND_PCM_ACCESS_RW_INTERLEAVED,
+                                             2, RATE, 0, 100000)
+            if rc < 0:
+                log("pcm params %s: %s" % (stream, self._err(rc)))
+            # No data ever moves on a hostless PCM: never stop on an
+            # "underrun" (otherwise a playback start fails with EPIPE).
+            sw = ctypes.c_void_p()
+            boundary = ctypes.c_ulong()
+            if self.lib.snd_pcm_sw_params_malloc(ctypes.byref(sw)) == 0:
+                self.lib.snd_pcm_sw_params_current(h, sw)
+                self.lib.snd_pcm_sw_params_get_boundary(sw, ctypes.byref(boundary))
+                self.lib.snd_pcm_sw_params_set_stop_threshold(h, sw, boundary)
+                self.lib.snd_pcm_sw_params_set_start_threshold(h, sw, boundary)
+                self.lib.snd_pcm_sw_params_set_silence_threshold(h, sw, ctypes.c_ulong(0))
+                self.lib.snd_pcm_sw_params_set_silence_size(h, sw, boundary)
+                rc = self.lib.snd_pcm_sw_params(h, sw)
+                if rc < 0:
+                    log("pcm sw params %s: %s" % (stream, self._err(rc)))
+                self.lib.snd_pcm_sw_params_free(sw)
+            rc = self.lib.snd_pcm_start(h)
+            if rc < 0:
+                log("pcm start %s: %s" % (stream, self._err(rc)))
+            self.handles.append(h)
+        log("hostless pcm %s: %d of 2 directions open" % (PCM_NAME, len(self.handles)))
+
+    def close(self):
+        for h in self.handles:
+            self.lib.snd_pcm_drop(h)
+            self.lib.snd_pcm_close(h)
+        self.handles = []
+
+
+# ---------------------------------------------------------------- call state
+
+class CallWatch:
+    """Call states from ModemManager over the system D-Bus, no subprocesses."""
+    MM = "org.freedesktop.ModemManager1"
+
+    def __init__(self):
+        from gi.repository import Gio, GLib
+        self.Gio, self.GLib = Gio, GLib
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    def _call(self, path, iface, method, args, reply):
+        return self.bus.call_sync(self.MM, path, iface, method, args,
+                                  self.GLib.VariantType.new(reply),
+                                  self.Gio.DBusCallFlags.NONE, 2000, None).unpack()
+
+    modems = frozenset()        # voice modem object paths seen by the last states()
+
+    def states(self):
+        """{call path: MMCallState}; empty when ModemManager is not there."""
+        out = {}
+        try:
+            objs = self._call("/org/freedesktop/ModemManager1",
+                              "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
+                              None, "(a{oa{sa{sv}}})")[0]
+        except Exception:
+            self.modems = frozenset()
+            return out
+        self.modems = frozenset(p for p, i in objs.items() if self.MM + ".Modem.Voice" in i)
+        for path, ifaces in objs.items():
+            voice = ifaces.get(self.MM + ".Modem.Voice")
+            if not voice:
+                continue
+            for call in voice.get("Calls", []):
+                try:
+                    st = self._call(call, "org.freedesktop.DBus.Properties", "Get",
+                                    self.GLib.Variant("(ss)", (self.MM + ".Call", "State")),
+                                    "(v)")[0]
+                    out[call] = int(st)
+                except Exception:
+                    pass
+        return out
+
+    def need_audio(self):
+        return any(st in AUDIO_STATES for st in self.states().values())
+
+
+# any call at all (ringing in, waiting too): no suspend, and no suspend on a
+# closed lid either, which is how the Cosmo is held to the ear. Suspend stops
+# the modem (cosmo-lte-sleep), so it would drop the call.
+CALL_STATES = AUDIO_STATES | {3, 6}           # + ringing-in, waiting
+
+
+def restart_calls_app(reason):
+    """GNOME Calls keeps running when ModemManager goes away and comes back
+    (cosmo-lte restarts it at every modem start) but no longer sees the new
+    modem: incoming calls then ring in ModemManager and nothing shows
+    (2026-12-01). Restart the user's cosmo-calls.service for every graphical
+    session user."""
+    r = subprocess.run(["loginctl", "list-sessions", "--no-legend"], capture_output=True, text=True)
+    users = sorted({f[2] for f in (l.split() for l in r.stdout.splitlines()) if len(f) >= 3})
+    for u in users:
+        q = subprocess.run(["systemctl", "--user", "-M", u + "@", "try-restart", "cosmo-calls.service"],
+                           capture_output=True, text=True)
+        if q.returncode != 0 and ("not found" in q.stderr or "not loaded" in q.stderr):
+            continue            # GNOME Calls removed (cosmo-phone polls MM itself)
+        log("calls app restarted for %s (%s)%s" % (u, reason, "" if q.returncode == 0 else ": " + q.stderr.strip()))
+
+
+class SleepBlock:
+    """logind inhibitor (sleep, handle-lid-switch) held while a call exists."""
+
+    def __init__(self, gio_bus):
+        self.bus = gio_bus
+        self.fd = None
+
+    def hold(self, on):
+        if on and self.fd is None:
+            try:
+                from gi.repository import Gio, GLib
+                res, fds = self.bus.call_with_unix_fd_list_sync(
+                    "org.freedesktop.login1", "/org/freedesktop/login1",
+                    "org.freedesktop.login1.Manager", "Inhibit",
+                    GLib.Variant("(ssss)", ("sleep:handle-lid-switch", "cosmo-voice",
+                                            "phone call", "block")),
+                    GLib.VariantType.new("(h)"), Gio.DBusCallFlags.NONE, 5000, None, None)
+                self.fd = fds.get(res.unpack()[0])
+                log("call: suspend and lid switch blocked")
+            except Exception as e:
+                log("call: could not block suspend:", e)
+        elif not on and self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+            log("call over: suspend and lid switch allowed again")
+
+
+def active_call():
+    """True if ModemManager has a call in state active"""
+    r = subprocess.run(["mmcli", "-m", "any", "--voice-list-calls"], capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if "/Call/" not in line:
+            continue
+        path = line.split()[0]
+        s = subprocess.run(["mmcli", "-o", path, "-K"], capture_output=True, text=True).stdout
+        for l in s.splitlines():
+            if l.startswith("call.properties.state ") and l.split(":", 1)[1].strip() == "active":
+                return True
+    return False
+
+
+# ---------------------------------------------------------------- modes
+
+def call_audio_on(sp, pcm):
+    mixer(True)
+    if _mic_muted:
+        mute_mic(True)
+    pcm.open()
+    return sp.on()
+
+
+def call_audio_off(sp, pcm):
+    sp.off()                    # SPH_OFF first, then the PCMs (q25 order)
+    pcm.close()
+    mixer(False)
+
+
+def session_users():
+    r = subprocess.run(["loginctl", "list-sessions", "--no-legend"], capture_output=True, text=True)
+    return sorted({f[2] for f in (l.split() for l in r.stdout.splitlines()) if len(f) >= 3})
+
+
+def sound_server_hold(on):
+    """Suspend (on) or release the users' PipeWire ALSA sinks.
+
+    PipeWire keeps the codec playback device open for about 5 s after the
+    ringtone ends; the call's hostless stream must start on a closed back end
+    (see wait_playback_closed). Suspending the sinks closes the device at once
+    and also keeps notification sounds off the back end during the call."""
+    import pwd
+    for u in session_users():
+        try:
+            uid = pwd.getpwnam(u).pw_uid
+        except KeyError:
+            continue
+        env = ["runuser", "-u", u, "--", "env", "XDG_RUNTIME_DIR=/run/user/%d" % uid]
+        try:
+            r = subprocess.run(env + ["pactl", "list", "short", "sinks"],
+                               capture_output=True, text=True, timeout=5)
+            sinks = [l.split("\t")[1] for l in r.stdout.splitlines()
+                     if "\t" in l and l.split("\t")[1].startswith("alsa_output.")]
+            for s in sinks:
+                subprocess.run(env + ["pactl", "suspend-sink", s, "1" if on else "0"],
+                               capture_output=True, text=True, timeout=5)
+            if sinks:
+                log("sound server sinks %s for %s: %s"
+                    % ("suspended" if on else "released", u, ", ".join(sinks)))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log("sound server hold %s for %s failed: %s" % (on, u, e))
+
+
+def wait_playback_closed(timeout=3.0):
+    """Wait until no other playback stream of the card is open.
+
+    The ringtone (feedbackd) plays through the codec's DL path at 48 kHz. If
+    the hostless speech stream opens while that stream is still closing, DPCM
+    keeps the back end's 48 kHz hw_params, the codec DL never gets the 8 kHz
+    call rate, and the earpiece stays silent while the mic still works
+    (2026-12-02, 00:13 and 00:21 calls)."""
+    import glob
+    m = re.search(r"DEV=(\d+)", PCM_NAME)
+    own = "pcm%sp" % (m.group(1) if m else "7")
+    end = time.monotonic() + timeout
+    busy = []
+    while True:
+        busy = []
+        for st in glob.glob("/proc/asound/%s/pcm*p/sub*/status" % CARD):
+            if "/%s/" % own in st:
+                continue
+            try:
+                with open(st) as f:
+                    if f.read().strip() != "closed":
+                        busy.append(st.split("/")[4])
+            except OSError:
+                pass
+        if not busy or time.monotonic() >= end:
+            break
+        time.sleep(0.1)
+    if busy:
+        log("playback still open on %s after %.0f s: call audio may stay silent"
+            % (",".join(busy), timeout))
+
+
+def serve():
+    import signal
+    sp, pcm, talking = Speech(), None, False
+    watch = CallWatch()
+    block = SleepBlock(watch.bus)
+    last_modems = None          # voice modems at the previous pass
+    ctl = open_ctl()
+    log("serving %s, pcm %s, %d Hz" % (DEV, PCM_NAME, RATE))
+
+    # Never leave the modem with speech on: a restart of this daemon in the
+    # middle of a call did that, and the next incoming call then crashed the
+    # modem (2026-12-01 22:35, MD exception one second after RING).
+    def stop(*_):
+        if talking and sp.fd is not None:
+            try:
+                call_audio_off(sp, pcm)
+            except Exception as e:
+                log("stop: speech off failed:", e)
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    while True:
+        if sp.fd is None:
+            if not os.path.exists(DEV):
+                time.sleep(5)
+                continue
+            try:
+                sp.open()
+            except OSError as e:
+                log("open %s: %s" % (DEV, e))
+                time.sleep(5)
+                continue
+            # a fresh start (of this daemon or of the modem): make sure speech
+            # is off unless a call is already up
+            try:
+                if not watch.need_audio():
+                    sp.pump(0.5)
+                    sp.off()
+            except OSError as e:
+                log("initial speech off:", e)
+        try:
+            sp.pump(0.5)
+            handle_ctl(ctl, talking)
+            states = watch.states().values()
+            if watch.modems and watch.modems != last_modems:
+                restart_calls_app("new modem in ModemManager")
+            last_modems = watch.modems
+            block.hold(any(st in CALL_STATES for st in states))
+            call = any(st in AUDIO_STATES for st in states)
+            if talking:
+                ear_end_follow()
+            if call and not talking:
+                log("call needs audio: speech on")
+                sound_server_hold(True)
+                wait_playback_closed()
+                pcm = pcm or HostlessPcm()
+                call_audio_on(sp, pcm)
+                talking = True
+            elif talking and not call:
+                log("call over: speech off")
+                call_audio_off(sp, pcm)
+                sound_server_hold(False)
+                talking = False
+                handle_ctl_reset()
+        except OSError as e:
+            log("modem link lost (%s): reopening" % e)
+            if talking and pcm:
+                pcm.close()
+                mixer(False)
+                sound_server_hold(False)
+            talking = False
+            sp.close()
+            time.sleep(5)
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    arg = float(sys.argv[2]) if len(sys.argv) > 2 else None
+    if cmd == "serve":
+        serve()
+    sp = Speech()
+    sp.open()
+    if cmd == "off-test":
+        sp.pump(1)
+        sp.off()
+        sp.pump(3)
+    elif cmd == "listen":
+        sp.pump(arg or 30)
+    elif cmd == "on-test":
+        if not active_call():
+            sys.exit("no active call in ModemManager: start a call first")
+        pcm = HostlessPcm()
+        if call_audio_on(sp, pcm):
+            sp.pump(arg or 20)
+        call_audio_off(sp, pcm)
+    else:
+        print(__doc__)
+        sys.exit(2)
+    sp.close()
+
+
+if __name__ == "__main__":
+    main()

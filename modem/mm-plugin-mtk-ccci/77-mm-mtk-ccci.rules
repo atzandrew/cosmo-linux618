@@ -1,0 +1,9 @@
+# MediaTek integrated modem over CCCI: AT port wwan0at0 and a raw-IP net device.
+# cosmo-md1: Cosmo Communicator (MT6771), net device ccmni0. mt6739-ccci: AGM M7, wwan0.
+
+ACTION!="add|change|move|bind", GOTO="mm_mtk_ccci_end"
+
+SUBSYSTEM=="wwan", ATTR{type}=="AT", DRIVERS=="cosmo-md1|mt6739-ccci", ENV{ID_MM_PORT_TYPE_AT_PRIMARY}="1", ENV{ID_MM_PHYSDEV_UID}="mtk-ccci-modem"
+SUBSYSTEM=="net", DRIVERS=="cosmo-md1|mt6739-ccci", ENV{ID_MM_CANDIDATE}="1", ENV{ID_MM_PHYSDEV_UID}="mtk-ccci-modem"
+
+LABEL="mm_mtk_ccci_end"

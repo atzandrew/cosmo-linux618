@@ -1,0 +1,9 @@
+[Unit]
+Description=Start the Cosmo LTE modem a while after boot
+
+[Timer]
+OnBootSec=40
+AccuracySec=1
+
+[Install]
+WantedBy=timers.target

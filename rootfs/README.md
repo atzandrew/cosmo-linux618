@@ -14,3 +14,31 @@ then `systemctl daemon-reload` for units.
 - `usr/local/sbin/cosmo-power-key`, `etc/systemd/system/cosmo-power-key.service`
   (enabled), `etc/systemd/logind.conf.d/cosmo-power-key.conf`: hold the power
   (Esc) key 4 s = clean power off; a tap is Esc; logind ignores power keys. Needs mt6358-keys on.
+
+## Modem and calls (experimental, see `modem/README.md`)
+
+- `usr/local/sbin/cosmo-lte`, `etc/cosmo-lte.conf`,
+  `etc/systemd/system/cosmo-lte.service` (+ `.timer`),
+  `usr/lib/systemd/system-sleep/cosmo-lte-sleep`: boot the modem
+  (`/usr/local/lib/cosmo-lte/cosmo-md1.ko`, `/usr/local/sbin/ccci-fsd` on the
+  NVRAM copy in `/var/lib/ccci-fs`) and keep it healthy; `MODE=mm` hands
+  registration, data and SMS to ModemManager; `SUSPEND_MODEM=keep` keeps it
+  running across sleep.
+- `etc/systemd/system/ModemManager.service.d/cosmo-no-suspend-resume.conf`:
+  ModemManager must not re-probe the modem after sleep.
+- `usr/local/sbin/cosmo-voice`, `etc/systemd/system/cosmo-voice.service`,
+  `etc/default/cosmo-voice`: call audio (speech control, routes, earpiece
+  end from the accelerometer, sleep inhibitor during calls, control socket
+  `/run/cosmo-voice/ctl.sock` for the loudspeaker and mute).
+- `usr/lib/systemd/system-sleep/cosmo-accel-resume`: rebinds the BMI160
+  after deep sleep (it reads 0 on every axis otherwise).
+- `usr/local/bin/cosmo-phone`, `usr/lib/systemd/user/cosmo-phone.service`,
+  `usr/share/applications/kr.cosmo.Phone.desktop`: the phone app.
+- `usr/local/bin/cosmo-callaudio`, `usr/lib/systemd/user/cosmo-callaudio.service`,
+  `usr/share/dbus-1/services/org.mobian_project.CallAudio.service`:
+  CallAudio stand-in on the session bus.
+- `usr/local/sbin/cosmo-codi`, `etc/systemd/system/cosmo-codi.service`
+  (+ `.d/priority.conf`): cover display link with calls on the cover.
+- `usr/local/sbin/cosmo-esim`, `usr/local/lib/cosmo-lte/aw6302.py`: eSIM
+  through the AW6302 SIM switch (needs `lpac`). `usr/local/sbin/cosmo-imei`:
+  show the IMEIs.

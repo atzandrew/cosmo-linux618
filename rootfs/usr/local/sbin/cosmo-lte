@@ -1,0 +1,673 @@
+#!/usr/bin/env python3
+"""cosmo-lte: bring the Cosmo Communicator's internal modem (MD1) up and keep
+an LTE data bearer on ccmni0.
+
+  cosmo-lte run       daemon (systemd runs this)
+  cosmo-lte status    what the daemon last reported
+  cosmo-lte clear     forget an unfinished start (see "start marker")
+
+What it does, in order: checks that no calibration partition is mounted and
+records their checksums; loads cosmo-md1.ko with fresh AUXADC codes; runs the
+boot stages; starts ccci-fsd sandboxed on the NVRAM COPY; sets the APN, turns
+the radio on and waits for registration; activates the bearer; gives ccmni0
+its address and a default route with a high metric (Wi-Fi wins while it is
+there). Then it watches: bearer lost -> activate again; registration lost ->
+wait and activate again; modem exception or silent AT port -> full restart.
+On stop it turns the modem off and compares the partition checksums.
+
+MODE=mm in /etc/cosmo-lte.conf: only boot the modem, with a WWAN AT port
+(/dev/wwan0at0), and leave registration, data and SMS to ModemManager and
+NetworkManager. The daemon then only watches the modem's health.
+
+Start marker: /var/lib/cosmo-lte/starting exists from just before the module
+is loaded until the modem is up. If it is still there at the next start, the
+last start never finished (hang, reset), and the daemon refuses to run until
+"cosmo-lte clear". This keeps a bad modem start from repeating at every boot.
+
+No SIM: the modem is turned off again and the daemon exits cleanly.
+The real nvram/nvdata/nvcfg/protect/proinfo partitions are never mounted or
+written. IMEI/IMSI/ICCID never reach the journal: runs of 10+ digits are
+masked.
+"""
+import glob
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import time
+
+CONF = "/etc/cosmo-lte.conf"
+STATE = "/var/lib/cosmo-lte"
+RUN = "/run/cosmo-lte"
+MARK = STATE + "/starting"
+KO = "/usr/local/lib/cosmo-lte/cosmo-md1.ko"
+DBG = "/sys/kernel/debug/cosmo-md1"
+PARAMS = "/sys/module/cosmo_md1/parameters"
+ATDEV = "/dev/cosmo_md1_at"
+WWAN_AT = "/dev/wwan0at0"                # MODE=mm: the AT port is a WWAN port
+FSD = "/usr/local/sbin/ccci-fsd"
+FSDATA = "/var/lib/ccci-fs"
+FSUNIT = "cosmo-lte-fsd"
+PARTS = ("nvram", "nvdata", "nvcfg", "protect1", "protect2", "proinfo")
+BYLABEL = "/dev/disk/by-partlabel/"
+
+# APN by the SIM's home network (MCC+MNC, the first 5 digits of the IMSI), used
+# when /etc/cosmo-lte.conf says APN=auto. MVNOs use their host network's APN.
+APNS = {"45005": "lte.sktelecom.com", "45011": "lte.sktelecom.com",
+        "45002": "lte.ktfwing.com", "45004": "lte.ktfwing.com", "45008": "lte.ktfwing.com",
+        "45006": "internet.lguplus.co.kr"}
+cfg = {"APN": "auto", "IPTYPE": "IP", "METRIC": "700",
+       "DEFAULT_ROUTE": "yes", "VOICE": "no", "MODULE_ARGS": "crystal_32k=0 cldma_dma_bits=32 trace=0",
+       "REG_TIMEOUT": "180", "CHECK_NV": "yes", "MODE": "daemon"}
+stopping = False
+PRIVATE = ("+ESIMIND", "+EUSIM", "+CIMI", "+ICCID", "+CGSN", "+EGMR", "+CNUM")   # never logged
+
+
+def mask(s):
+    return re.sub(r"\d{10,22}", lambda m: "<%d digits>" % len(m.group(0)), s)
+
+
+def log(*a):
+    print(mask(" ".join(str(x) for x in a)), flush=True)
+
+
+def sh(*cmd, check=False, quiet=False):
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if r.returncode and not quiet:
+        log("command failed (%d):" % r.returncode, " ".join(cmd), "|", r.stdout.strip()[:200])
+    if r.returncode and check:
+        raise Fail("command failed: " + " ".join(cmd))
+    return r.stdout
+
+
+class Fail(Exception):
+    pass
+
+
+class NoSim(Exception):
+    pass
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def status(state, **kw):
+    kw.update(state=state, time=time.strftime("%F %T"))
+    os.makedirs(RUN, exist_ok=True)
+    tmp = RUN + "/status.tmp"
+    with open(tmp, "w") as f:
+        json.dump(kw, f)
+    os.replace(tmp, RUN + "/status")
+    log("state:", state, " ".join("%s=%s" % (k, v) for k, v in kw.items() if k not in ("state", "time")))
+
+
+def load_conf():
+    try:
+        for line in read(CONF).splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip().strip('"')
+    except FileNotFoundError:
+        pass
+
+
+# ---------------------------------------------------------------- safety
+
+def nv_sums():
+    out = {}
+    for p in PARTS:
+        out[p] = sh("sha256sum", BYLABEL + p, check=True).split()[0]
+    return out
+
+
+def nv_guard():
+    real = {os.path.realpath(BYLABEL + p): p for p in PARTS + ("persist",) if os.path.exists(BYLABEL + p)}
+    for line in read("/proc/mounts").splitlines():
+        src = os.path.realpath(line.split()[0]) if line.startswith("/") else ""
+        if src in real:
+            raise Fail("calibration partition %s is mounted" % real[src])
+    if not os.path.isdir(FSDATA + "/data/nvdata/md"):
+        raise Fail("no NVRAM copy in " + FSDATA)
+
+
+# ---------------------------------------------------------------- modem boot
+
+def stage():
+    try:
+        return re.search(r"^stage: (.*)$", read(DBG + "/status"), re.M).group(1)
+    except (OSError, AttributeError):
+        return None
+
+
+def run(word):
+    try:
+        with open(DBG + "/run", "w") as f:
+            f.write(word)
+    except OSError as e:
+        raise Fail("modem stage %s failed: %s" % (word, e))
+
+
+def adc_raw():
+    sh("modprobe", "mt6577_auxadc", quiet=True)
+    for d in glob.glob("/sys/bus/iio/devices/iio:device*"):
+        try:
+            if "11001000" in read(d + "/name") and os.path.exists(d + "/in_voltage2_input"):
+                # mainline IIO gives millivolts = raw * 1500 / 4096; the modem wants raw
+                return ",".join(str((int(read("%s/in_voltage%d_input" % (d, c))) * 4096 + 750) // 1500)
+                                for c in range(3))
+        except OSError:
+            pass
+    raise Fail("no SoC AUXADC IIO device")
+
+
+def modem_off():
+    sh("ip", "link", "set", "ccmni0", "down", quiet=True)
+    if os.path.exists(DBG + "/run"):
+        try:
+            run("off")
+        except Fail as e:
+            log(e)
+    sh("systemctl", "stop", FSUNIT, quiet=True)
+    sh("systemctl", "reset-failed", FSUNIT, quiet=True)
+
+
+def modem_boot():
+    if os.path.isdir("/sys/module/cosmo_md1"):
+        if stage() != "idle":
+            log("modem was left running: turning it off first")
+            modem_off()
+            time.sleep(2)
+        sh("rmmod", "cosmo_md1", check=True)
+    sh("modprobe", "wwan", quiet=True)
+    sh("insmod", KO, *cfg["MODULE_ARGS"].split(), "adc_raw=" + adc_raw(),
+       "at_wwan=%d" % (cfg["MODE"] == "mm"), check=True)
+    # VOICE=yes: the ccci_aud port (call audio control, driver v6+) is created
+    # at stage 1c and registered as /dev/ccci_aud by stage "aud" after HS2
+    voice = cfg.get("VOICE", "no") == "yes"
+    for p in ("allow_fs", "allow_at", "allow_net") + (("allow_aud",) if voice else ()):
+        with open("%s/%s" % (PARAMS, p), "w") as f:
+            f.write("1")
+    for s in ("1a", "1b", "1c", "1d", "fs"):
+        run(s)
+    sh("systemctl", "reset-failed", FSUNIT, quiet=True)
+    sh("systemd-run", "--quiet", "--collect", "--unit=" + FSUNIT,
+       "-p", "ProtectSystem=strict", "-p", "ReadWritePaths=" + FSDATA, "-p", "ProtectHome=yes",
+       "-p", "PrivateNetwork=yes", "-p", "NoNewPrivileges=yes", "-p", "PrivateTmp=yes",
+       "-p", "DevicePolicy=closed", "-p", "DeviceAllow=/dev/ccci_fs rw",
+       "-p", "ProtectKernelModules=yes", "-p", "ProtectKernelTunables=yes",
+       FSD, "/dev/ccci_fs", FSDATA + "/data", check=True)
+    time.sleep(4)
+    run("at")
+    run("net")
+    if voice:
+        run("aud")
+
+
+def modem_trouble():
+    try:
+        s = read(DBG + "/status")
+    except OSError:
+        return "no status"
+    m = re.search(r"md exception (\d+)", s)
+    if m and int(m.group(1)):
+        return "modem exception"
+    m = re.search(r"\bwdt (\d+)", s)
+    if m and int(m.group(1)):
+        return "modem watchdog"
+    if sh("systemctl", "is-active", FSUNIT, quiet=True).strip() != "active":
+        return "ccci-fsd stopped"
+    return None
+
+
+# ---------------------------------------------------------------- AT port
+
+class AT:
+    FINAL = re.compile(r"^(OK|ERROR|\+CM[ES] ERROR: .*|NO CARRIER)$")
+
+    def __init__(self, dev=None):
+        self.fd = os.open(dev or ATDEV, os.O_RDWR | os.O_NONBLOCK)
+        self.buf = b""
+        self.urc = []           # unsolicited lines not yet looked at
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+    def lines(self, timeout):
+        """Read for up to timeout seconds; return the complete lines that came."""
+        out = []
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        if r:
+            try:
+                self.buf += os.read(self.fd, 4096)
+            except BlockingIOError:
+                pass
+            while b"\n" in self.buf:
+                line, self.buf = self.buf.split(b"\n", 1)
+                line = line.decode("latin1", "replace").strip()
+                if line:
+                    out.append(line)
+        return out
+
+    def cmd(self, c, timeout=10, quiet=False):
+        """Send one command. Returns (final line, lines before it)."""
+        os.write(self.fd, c.encode() + b"\r")
+        got, end = [], time.time() + timeout
+        while time.time() < end:
+            for line in self.lines(0.5):
+                if self.FINAL.match(line):
+                    if not quiet:
+                        shown = [x for x in got if not x.startswith(PRIVATE)]
+                        log("AT", c, "->", line, ("| " + " | ".join(shown)) if shown else "")
+                    self.urc += [x for x in got if x.startswith("+C") or x.startswith("+E")]
+                    return line, got
+                if line != c:
+                    got.append(line)
+        raise Fail("no answer to " + c)
+
+    def ok(self, c, timeout=10):
+        final, got = self.cmd(c, timeout)
+        if final != "OK":
+            raise Fail("%s: %s" % (c, final))
+        return got
+
+    def wait(self, pattern, timeout):
+        """Wait for a line (already seen or new) that matches pattern."""
+        end = time.time() + timeout
+        while True:
+            for i, line in enumerate(self.urc):
+                m = re.search(pattern, line)
+                if m:
+                    del self.urc[:i + 1]
+                    return m
+            if time.time() >= end:
+                return None
+            self.urc += self.lines(0.5)
+
+
+def cereg_stat(line):
+    """+CEREG: <n>,<stat>[,...] (answer to a query) or +CEREG: <stat>[,...] (unsolicited)."""
+    f = line.split(":", 1)[1].split(",")
+    if len(f) >= 2 and f[1].strip().isdigit():
+        return int(f[1])
+    return int(f[0]) if f[0].strip().isdigit() else -1
+
+
+def registered(at):
+    _, got = at.cmd("AT+CEREG?", quiet=True)
+    for line in got:
+        if line.startswith("+CEREG:"):
+            return cereg_stat(line)
+    return -1
+
+
+def sim_plmn(at):
+    _, got = at.cmd("AT+CIMI", quiet=True)       # never logged: only 5 digits kept
+    for line in got:
+        if re.fullmatch(r"\d{14,15}", line):
+            return line[:5]
+    return None
+
+
+def radio_on(at, radio=True):
+    at.cmd("ATE0")
+    at.ok("AT+CFUN=4", 30)                  # SIM on, radio off: the SIM state is unknown before this
+    text = ""
+    for _ in range(10):
+        at.wait(r"\+ECPIN|\+ESIMS", 2)
+        final, got = at.cmd("AT+CPIN?", quiet=True)
+        text = " ".join(got) + " " + final
+        if "READY" in text or "SIM P" in text:
+            break
+        time.sleep(1)
+    log("SIM:", text.strip())
+    if "READY" not in text:
+        if "SIM PIN" in text or "SIM PUK" in text:
+            raise Fail("the SIM asks for a PIN/PUK: unlock it by hand, the daemon never enters one")
+        raise NoSim(text.strip())
+    if cfg["APN"] in ("", "auto"):
+        plmn = sim_plmn(at)
+        if plmn not in APNS:
+            raise Fail("unknown home network %s: set APN= in %s" % (plmn, CONF))
+        cfg["APN"] = APNS[plmn]
+        log("home network %s, APN %s" % (plmn, cfg["APN"]))
+    apn = cfg["APN"]
+    at.cmd("AT+CEREG=3")
+    at.cmd("AT+CGEREP=1")
+    at.ok('AT+EIAAPN="%s",0' % apn)         # initial attach APN: without it the network rejects
+    at.ok('AT+CGDCONT=1,"%s","%s"' % (cfg["IPTYPE"], apn))
+    # call progress reports: without them this modem keeps incoming calls out
+    # of +CLCC and ModemManager ends every ringing call (2026-12-01). The MM
+    # plugin sends it too, but without checking the answer.
+    at.cmd("AT+ECPI=4294967295")
+    if radio:
+        at.ok("AT+CFUN=1", 60)
+
+
+def wait_registered(at, timeout):
+    end = time.time() + timeout
+    last = None
+    while time.time() < end and not stopping:
+        s = registered(at)
+        if s != last:
+            log("registration state", s)
+            last = s
+        if s in (1, 5):
+            return
+        if s == 3:
+            raise Fail("the network denied registration (check the APN in %s)" % CONF)
+        at.urc += at.lines(2)
+    raise Fail("not registered after %d s" % timeout)
+
+
+def bearer_up(at):
+    """Activate the default bearer. Returns (interface, address, aid, ifid, dns list)."""
+    apn = cfg["APN"]
+    at.urc.clear()
+    for c in ("AT+EIFCONFIG=3", "AT+EIAREG=1", "AT+EDALLOW=1"):
+        at.cmd(c)
+    # adding an APN that is already in the table gives CME ERROR 5841: harmless
+    at.cmd('AT+EAPNSET="%s",1,"%s","%s"' % (apn, apn, apn), quiet=True)
+    at.cmd('AT+EAPNSET="%s",2,"type=default,supl,hipri;protocol=%s;roaming_protocol=%s;authtype=2;'
+           'carrier_enabled=1;max_conns=0;max_conns_time=0;wait_time=0;bearer_bitmask=2147352575;'
+           'inactive_timer=0"' % (apn, cfg["IPTYPE"], cfg["IPTYPE"]), quiet=True)
+    final, got = at.cmd('AT+EAPNACT=1,"%s","default",0' % apn, 60)
+    if final != "OK":
+        raise Fail("bearer activation: " + final)
+    at.urc += got
+    seen = list(at.urc)
+    m = at.wait(r"\+EIF: *(\d+), *ifup, *\d+, *(\d+\.\d+\.\d+\.\d+)", 15)
+    if not m:
+        raise Fail("no +EIF after bearer activation")
+    ifid, addr = int(m.group(1)), m.group(2)
+    at.urc += at.lines(1)
+    aid = 0
+    for line in seen + at.urc:
+        a = re.search(r"\+CGEV: ME PDN ACT (\d+)|\+EAPNACT: *(\d+)", line)
+        if a:
+            aid = int(a.group(1) or a.group(2))
+    at.cmd('AT+EIF=%d,"ifst","up",1' % ifid)
+    at.cmd('AT+EPDN=%d,"ifst",20' % aid)
+    dns, mtu = [], 1428
+    _, got = at.cmd("AT+CGCONTRDP", quiet=True)
+    for line in got:
+        if line.startswith("+CGCONTRDP:"):
+            dns += [x for x in re.findall(r'"(\d+\.\d+\.\d+\.\d+)"', line) if x != addr and x not in dns]
+    at.urc += at.lines(1)
+    for line in at.urc:
+        e = re.search(r'\+EPDN: *\d+, *"new", *\d+, *\d+, *(\d+)|\+EIF: *\d+, *mtu, *(\d+)', line)
+        if e and e.group(2):
+            mtu = int(e.group(2))
+            continue
+        if e and 576 <= int(e.group(1)) <= 1500:
+            mtu = int(e.group(1))
+    # The modem picks ccmni index ifid % 100 (100, 201, 302 ...). The driver has
+    # one net device, ccmni0, which follows the modem to that index (driver v7,
+    # RPC LHIF mapping), so the interface is always ccmni0.
+    return "ccmni0", addr, aid, ifid, dns, mtu
+
+
+def bearer_down(at, aid, ifid):
+    try:
+        at.cmd("AT+EAPNACT=0,%d" % aid, 20)
+        at.cmd('AT+EIF=%d,"ifst","down",1' % ifid)
+    except (Fail, OSError) as e:
+        log("bearer down:", e)
+
+
+# ---------------------------------------------------------------- network
+
+def net_up(ifname, addr, dns, mtu):
+    if not os.path.exists("/sys/class/net/" + ifname):
+        raise Fail("the modem picked %s, which does not exist" % ifname)
+    sh("ip", "addr", "flush", "dev", ifname, quiet=True)
+    sh("ip", "link", "set", ifname, "mtu", str(mtu), "up", check=True)
+    sh("ip", "addr", "add", addr + "/32", "dev", ifname, check=True)
+    if cfg["DEFAULT_ROUTE"] == "yes":
+        sh("ip", "route", "replace", "default", "dev", ifname, "metric", cfg["METRIC"], check=True)
+    for d in dns:
+        sh("ip", "route", "replace", d + "/32", "dev", ifname, quiet=True)
+    os.makedirs(RUN, exist_ok=True)
+    with open(RUN + "/resolv.conf", "w") as f:
+        f.write("".join("nameserver %s\n" % d for d in dns))
+
+
+def dns_fill():
+    """NetworkManager (and Tailscale) own /etc/resolv.conf and leave it without
+    servers when Wi-Fi is gone. Fill in the LTE servers only then; when Wi-Fi
+    returns, its owner rewrites the file."""
+    try:
+        mine = read(RUN + "/resolv.conf")
+    except OSError:
+        return
+    if not mine:
+        return
+    for path in ("/etc/resolv.conf", "/etc/resolv.pre-tailscale-backup.conf"):
+        try:
+            if os.path.islink(path) or re.search(r"^nameserver", read(path), re.M):
+                continue
+            with open(path, "a") as f:
+                f.write("# LTE servers, added by cosmo-lte while no other server is known\n" + mine)
+            log("DNS: no server in %s, LTE servers added" % path)
+        except OSError:
+            pass
+
+
+def net_down(ifname):
+    sh("ip", "route", "flush", "dev", ifname, quiet=True)
+    sh("ip", "addr", "flush", "dev", ifname, quiet=True)
+    sh("ip", "link", "set", ifname, "down", quiet=True)
+
+
+# ---------------------------------------------------------------- daemon
+
+def session(first):
+    """One modem life: boot, connect, watch. Returns when a full restart is due."""
+    before = None
+    nv_guard()
+    if cfg["CHECK_NV"] == "yes":
+        before = nv_sums()
+    with open(MARK, "w") as f:
+        f.write(time.strftime("%F %T\n"))
+        f.flush()
+        os.fsync(f.fileno())
+    sh("sync")
+    at, ifname, aid, ifid = None, None, 0, 0
+    try:
+        status("booting")
+        if cfg["MODE"] == "mm":
+            # ModemManager must not grab the new AT port before the attach setup
+            sh("systemctl", "stop", "ModemManager", quiet=True)
+        modem_boot()
+        os.unlink(MARK)
+        if cfg["MODE"] == "mm":
+            # Before ModemManager takes the AT port (/dev/wwan0at0): SIM check and
+            # the initial attach APN + context 1, with the radio still off, as the
+            # daemon mode does. The stored attach APN was lost once (2026-12-01):
+            # LTE attach then failed, the modem fell back to 3G and +EAPNACT
+            # answered 5841. Writing it at every modem start keeps that away.
+            try:
+                wat = AT(WWAN_AT)
+                try:
+                    wat.lines(1.0)
+                    radio_on(wat, radio=False)
+                    log("attach APN set for ModemManager")
+                finally:
+                    wat.close()
+            except NoSim as e:
+                log("no SIM for the attach setup:", e)
+            except (Fail, OSError) as e:
+                log("attach setup failed (ModemManager starts anyway):", e)
+            sh("systemctl", "start", "--no-block", "ModemManager", quiet=True)
+            # ModemManager owns the AT port and NetworkManager the connection;
+            # this daemon only keeps the modem powered and healthy.
+            status("modem up", mode="ModemManager")
+            while not stopping:
+                time.sleep(5)
+                trouble = modem_trouble()
+                if trouble:
+                    log("restart:", trouble)
+                    return
+            return
+        at = AT()
+        at.lines(1.0)
+        status("radio on")
+        radio_on(at)
+        while not stopping:
+            status("registering")
+            wait_registered(at, int(cfg["REG_TIMEOUT"]))
+            if stopping:
+                break
+            ifname, addr, aid, ifid, dns, mtu = bearer_up(at)
+            net_up(ifname, addr, dns, mtu)
+            status("connected", interface=ifname, address=addr, dns=",".join(dns), mtu=mtu, apn=cfg["APN"])
+            why = watch(at)
+            net_down(ifname)
+            ifname = None
+            if why == "restart":
+                return
+            if why == "stop":
+                break
+            if why == "bearer":
+                time.sleep(3)
+            status("reconnecting", reason=why)
+    finally:
+        if ifname:
+            net_down(ifname)
+        if at:
+            if stopping and ifname:
+                bearer_down(at, aid, ifid)
+            try:
+                at.cmd("AT+CFUN=4", 15)
+            except (Fail, OSError):
+                pass
+            at.close()
+        modem_off()
+        if os.path.exists(MARK):
+            os.unlink(MARK)     # the modem went off cleanly, so the start did not hang the system
+        if before is not None:
+            after = nv_sums()
+            if after == before:
+                log("real calibration partitions unchanged")
+            else:
+                log("!!! REAL CALIBRATION PARTITIONS DIFFER:",
+                    ", ".join(p for p in PARTS if before[p] != after[p]))
+
+
+def watch(at):
+    """Connected. Returns "bearer", "registration", "restart" or "stop"."""
+    silent = 0
+    next_check = time.time() + 30
+    while not stopping:
+        at.urc += at.lines(5)
+        dns_fill()
+        for line in at.urc:
+            if re.search(r"\+CGEV: (NW|ME) (PDN )?DEACT|\+CGEV: (NW|ME) DETACH|\+EIF: *\d+, *ifdown", line):
+                log("bearer lost:", line)
+                m = re.search(r"\+EIF: *(\d+), *ifdown", line)
+                if m:
+                    # confirm the interface is down, as the stock netagent does; without
+                    # this the modem keeps interface 100 busy and the next activation
+                    # gets 201 (ccmni1); driver v7 copes, but keep the modem tidy
+                    try:
+                        at.cmd('AT+EIF=%s,"ifst","down",1' % m.group(1))
+                    except Fail as e:
+                        log(e)
+                at.urc.clear()
+                return "bearer"
+            if line.startswith("+CEREG:") and cereg_stat(line) in (0, 2, 3, 4):
+                log("registration lost:", line)
+                at.urc.clear()
+                return "registration"
+        at.urc.clear()
+        if time.time() >= next_check:
+            next_check = time.time() + 30
+            trouble = modem_trouble()
+            if trouble:
+                log("restart:", trouble)
+                return "restart"
+            try:
+                s = registered(at)
+                silent = 0
+                if s not in (1, 5):
+                    log("registration state", s)
+                    return "registration"
+            except Fail:
+                silent += 1
+                log("AT port silent (%d)" % silent)
+                if silent >= 3:
+                    return "restart"
+    return "stop"
+
+
+def daemon():
+    global stopping
+
+    def on_term(*_):
+        global stopping
+        stopping = True
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    load_conf()
+    os.makedirs(STATE, exist_ok=True)
+    if os.path.exists(MARK):
+        status("refused", reason="the last start did not finish (%s); run: cosmo-lte clear" % read(MARK).strip())
+        return 0                # not a failure: systemd must not retry
+    starts = []
+    first = True
+    while not stopping:
+        starts = [t for t in starts if t > time.time() - 3600] + [time.time()]
+        if len(starts) > 4:
+            status("gave up", reason="4 modem restarts within an hour")
+            return 1
+        try:
+            session(first)
+        except NoSim as e:
+            status("no sim", reason=str(e))
+            return 0
+        except Fail as e:
+            status("failed", reason=str(e))
+        except OSError as e:
+            status("failed", reason="%s" % e)
+        first = False
+        for _ in range(20 * len(starts)):
+            if stopping:
+                break
+            time.sleep(1)
+    status("stopped")
+    return 0
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "run":
+        sys.exit(daemon())
+    if cmd == "clear":
+        if os.path.exists(MARK):
+            os.unlink(MARK)
+            print("start marker removed")
+        return
+    if cmd == "status":
+        try:
+            st = json.loads(read(RUN + "/status"))
+        except (OSError, ValueError):
+            st = {"state": "not running"}
+        for k in ("state", "time", "reason", "apn", "interface", "address", "dns", "mtu"):
+            if k in st:
+                print("%-10s %s" % (k, st[k]))
+        if os.path.exists(MARK):
+            print("start marker present: cosmo-lte clear")
+        return
+    print(__doc__)
+
+
+if __name__ == "__main__":
+    main()

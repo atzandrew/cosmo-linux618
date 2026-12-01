@@ -1,0 +1,11 @@
+[Unit]
+Description=Cosmo internal LTE modem (MD1) data connection
+After=NetworkManager.service
+ConditionPathExists=/usr/local/lib/cosmo-lte/cosmo-md1.ko
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/cosmo-lte run
+Restart=no
+TimeoutStopSec=60
+KillMode=mixed
