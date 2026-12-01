@@ -4653,3 +4653,39 @@ Findings 1-5) brought over; Cosmo on 10.0.20.183, Mozilla Firefox
   cosmo-webrender.js sha256 597c3c98...becb37.
 - Open: rotating text n=10 stays ~11 fps (84 ms frames; the Astro gets 59)
   and Canvas Lines c=1 has ~1 in 5 frames over 25 ms; not profiled.
+
+## 2026-12-01 (later): Firefox rotating-text gap on the Cosmo: glyph rasterization
+
+Rotating text n=10 (work.html, Firefox 161, Mesa +astro5, prefs on) runs
+10-18 fps on the Cosmo vs 59 on the Astro. Profiled
+(astro-linux618 tools/browser-bench/glyph-perf.sh: fresh instance, perf of
+the WrGlyphRasterizer thread; at perf_event_paranoid 2 user-space perf of
+own processes works with `--all-user -e cpu-clock:u -g --user-callchains`).
+- Not the GPU: Renderer thread 26 %, PAN_MESA_DEBUG=perf shows only normal
+  "Gallium flush" (578 in 14 s), no blit flushes.
+- Not the power profile: the device was in cosmo-saver (persisted Plasma
+  choice); Balanced (full tables) gives the same 17.6-18.5 fps.
+- The WrGlyphRasterizer thread: 80 % of one big core; 60 % FreeType, 30 %
+  libxul (stripped), 7 % libc.
+- Lever = fontconfig hint style (test Firefox only, FONTCONFIG_FILE with
+  /etc/fonts/fonts.conf + an override; DPR 2, viewport 1080x439):
+
+  | hintstyle / rgba | fps n=10 | glyph-thread samples in 8 s |
+  |---|---|---|
+  | slight / none (Cosmo default) | 17.6 | 12552 |
+  | slight / rgb | 9.9 | 14364 |
+  | full / none | 49.8 | 5429 |
+  | full / rgb (the Astro user's Plasma setting) | 37.8 | 6887 |
+
+  Both devices: Noto Sans Regular, libfreetype6 2.13.3+dfsg-1+deb13u2.
+  WebRender (gfx/wr/wr_glyph_rasterizer/src/platform/unix/font.rs:486,
+  Firefox main) disables hinting for rotated/skewed font transforms, so the
+  hint style mattering means these glyphs are rasterized hinted, untransformed,
+  and re-rasterized as the text moves. Open: why the glyph cache churns.
+- Side bug: after suspend/resume (14:49) CPUs 4-7 come back with
+  scaling_max_freq reset to 2106 MHz while tuned still says cosmo-saver;
+  cosmo-power-profile limits are not reapplied on resume (policy0 keeps
+  them, CPU0 never goes offline).
+- Switching the profile over SSH is refused by polkit (Unauthorized); the
+  first applet switch did not reach tuned-ppd (no D-Bus/polkit trace), the
+  second did.
