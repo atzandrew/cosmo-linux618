@@ -4619,3 +4619,37 @@ Image T1:
   password; a retry run as the profile owner from the service was refused
   by polkit ("Not authorized to control networking"). Fix: retry only when
   the password is stored system-wide (psk-flags 0).
+
+## 2026-12-01: Firefox prefs and Mesa +astro5 from the Astro
+
+The Astro's Firefox/Mesa fixes (astro-linux618 docs/firefox-perf.md,
+Findings 1-5) brought over; Cosmo on 10.0.20.183, Mozilla Firefox
+161.0~build1, kernel 6.18.58-cosmo-hj4.
+- Firefox prefs (gemini-debian 0dafd14,
+  overlay-cosmo/usr/lib/firefox/defaults/pref/cosmo-webrender.js):
+  `gfx.webrender.draw-calls-for-texture-copy=true` (WebRender treats
+  Panfrost as ARM's "Mali" driver and copies glyph uploads with one blit
+  each) and `widget.wayland.vsync.enabled=false` (Firefox's own vsync
+  thread instead of main-thread Wayland frame callbacks).
+- Mesa 26.1.6-1~bpo13+1+astro5 (was +astro1, held): adds Mesa MR !42613
+  backport (GPU PBO texture uploads, on for arch >= 6, so the G72 too) and
+  upstream 4fd93a00 (no flush-all around blits). Same debs as the Astro;
+  gemini-debian bin/build-mesa-astro.sh now builds this series and both
+  images install it.
+- Test (astro-linux618 tools/browser-bench/ab-config.sh, fresh instance per
+  config, Mesa from /proc/PID/maps and prefs checked; run under
+  kde-inhibit, the session auto-locked mid-run the first time):
+
+  | | +astro1, no prefs | +astro1 + prefs | +astro5 + prefs |
+  |---|---|---|---|
+  | rotating text n=10 | 1.9 fps | 11.2 fps | 11.1 fps |
+  | rotating text n=100 | 0.4 fps | 1.0 fps | 1.1 fps |
+  | MotionMark Images c=1, frames > 25 ms per run | 9, 47 | 4, 0 | 5, 4 |
+  | MotionMark Canvas Lines c=1 | 25.9 fps | 27.7 fps | 50.7 / 49.1 fps |
+  | pattern.html wrong pixels (of 1896480) | 0 | 0 | 0 |
+
+- Installed on the device (user, sudo): mesa-upgrade.sh -> +astro5 held
+  (libegl-mesa0 libgbm1 libgl1-mesa-dri libglx-mesa0 mesa-libgallium),
+  cosmo-webrender.js sha256 597c3c98...becb37.
+- Open: rotating text n=10 stays ~11 fps (84 ms frames; the Astro gets 59)
+  and Canvas Lines c=1 has ~1 in 5 frames over 25 ms; not profiled.
