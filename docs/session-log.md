@@ -4689,3 +4689,31 @@ own processes works with `--all-user -e cpu-clock:u -g --user-callchains`).
 - Switching the profile over SSH is refused by polkit (Unauthorized); the
   first applet switch did not reach tuned-ppd (no D-Bus/polkit trace), the
   second did.
+
+## 2026-12-01 (later): full hinting default; MotionMark 1.3 Firefox vs Chromium
+
+- Full font hinting installed (gemini-debian 5cf50ad,
+  /etc/fonts/conf.d/11-cosmo-hinting-full.conf + /etc/xdg/kdeglobals;
+  fc-match hintstyle 3). Rotating text with the system config: n=10
+  49.6 fps (was 17.6), n=100 11.3 fps (was ~1).
+- MotionMark 1.3 (cosmo-balanced, battery 46 %, page untouched; Firefox 161
+  with Mesa +astro5 and the prefs checked in the instance; Chromium 156):
+
+  | | Firefox 161 | Chromium 156 |
+  |---|---|---|
+  | **Score** | **209.70** | **212.54** |
+  | Multiply | 139.43 | 352.85 |
+  | Canvas Arcs | 335.31 | 421.09 |
+  | Leaves | 80.19 | 190.28 |
+  | Paths | 2166.08 | 4269.79 |
+  | Canvas Lines | 1150.38 | 5622.12 |
+  | Images | 68.68 | 13.42 |
+  | Design | 33.14 | 35.18 |
+  | Suits | 175.87 | 12.99 |
+
+  Firefox gaps (Multiply, Leaves, Paths, Canvas Lines) match the Astro's
+  (astro-linux618 docs/firefox-perf.md Finding 5), so they are Firefox-side,
+  not Cosmo-specific.
+- Tool note: mm-quiet.sh's GPU watchdog reads panfrost fdinfo engine times,
+  which stay 0 unless .../13040000.gpu/profiling = 1 (root); on the Cosmo it
+  killed a healthy run after 80 s. Firefox was rerun without it (mm-ff.sh).
