@@ -12,7 +12,7 @@ Usage: cosmo-panel-rotate            watch the screen and follow it
        cosmo-panel-rotate landscape  apply once
 """
 import sys
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import QEventLoop, QTimer
 from PyQt6.QtDBus import QDBusConnection, QDBusInterface
 from PyQt6.QtGui import QGuiApplication
 
@@ -29,7 +29,7 @@ panels().forEach(function (p) {
   if (p.readConfig("cosmoPortrait") == "1") top = p;
   else if (p.location == "bottom" && !bottom) bottom = p;
 });
-function moveTasks(from, to, x) {
+function moveTasks(from, to, x, upright) {
   var launchers = null;
   from.widgets().forEach(function (w) {
     if (w.type != "org.kde.plasma.icontasks") return;
@@ -40,10 +40,18 @@ function moveTasks(from, to, x) {
   if (launchers === null) return;
   // Read back as one comma-joined string; the applet wants a list.
   if (typeof launchers == "string") launchers = launchers ? launchers.split(",") : [];
-  var t = to.addWidget("org.kde.plasma.icontasks", x, 0, 200, to.height);
+  var t = x === undefined ? to.addWidget("org.kde.plasma.icontasks")
+                          : to.addWidget("org.kde.plasma.icontasks", x, 0, 200, to.height);
   t.currentConfigGroup = ["General"];
   t.writeConfig("launchers", launchers);
+  // Upright: only as wide as its icons, so the spacers around it centre it,
+  // and wider gaps between the icons for the finger.
+  t.writeConfig("fill", !upright);
+  t.writeConfig("iconSpacing", upright ? 2 : 1);
 }
+// Both rows stay full width and are centred by flexible spacers at their
+// ends. (Panels sized to their contents, stacked, made plasmashell loop.)
+var SPACER = "org.kde.plasma.panelspacer";
 """
 
 PORTRAIT = COMMON + r"""
@@ -53,16 +61,27 @@ if (bottom && !top) {
   top.height = bottom.height;
   top.floating = false;
   top.writeConfig("cosmoPortrait", "1");
-  moveTasks(bottom, top, 0);
+  top.addWidget(SPACER);
+  moveTasks(bottom, top, undefined, true);
+  top.addWidget(SPACER);
+  bottom.addWidget(SPACER, 0, 0, 1, bottom.height);
+  bottom.addWidget(SPACER);
   // A floating panel leaves a gap under the stacked row; flat while upright.
   bottom.writeConfig("cosmoFloating", bottom.floating ? "1" : "0");
   bottom.floating = false;
 }
 """
 
+# The spacers go first, in a script of their own: positions only make sense
+# once the panel has laid itself out again without them.
+UNSPACE = COMMON + r"""
+if (bottom && top)
+  bottom.widgets().forEach(function (w) { if (w.type == SPACER) w.remove(); });
+"""
+
 LANDSCAPE = COMMON + r"""
 if (bottom && top) {
-  moveTasks(top, bottom, bottom.height + 2);
+  moveTasks(top, bottom, bottom.height + 2, false);
   top.remove();
   bottom.floating = bottom.readConfig("cosmoFloating") != "0";
 }
@@ -74,11 +93,20 @@ def apply(mode):
                            QDBusConnection.sessionBus())
     if not shell.isValid():
         return False
-    reply = shell.call("evaluateScript", PORTRAIT if mode == "portrait" else LANDSCAPE)
-    if reply.errorMessage():
-        print("plasmashell:", reply.errorMessage(), file=sys.stderr)
-        return False
+    for i, script in enumerate([PORTRAIT] if mode == "portrait" else [UNSPACE, LANDSCAPE]):
+        if i:
+            wait(600)
+        reply = shell.call("evaluateScript", script)
+        if reply.errorMessage():
+            print("plasmashell:", reply.errorMessage(), file=sys.stderr)
+            return False
     return True
+
+
+def wait(ms):
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
 
 
 class Watcher:

@@ -4696,3 +4696,9 @@ battery cost of keeping the modem up, VoLTE.
   (a widget added with a position lands there; AppletOrder cannot be
   changed from a script). On this unit the pager and the show-desktop
   button were also removed (one virtual desktop).
+- Centring the two rows: panels sized to their contents (lengthMode fit),
+  stacked on one edge, sent plasmashell into a layout loop (100% CPU, no
+  D-Bus reply) when the launcher opened. Both rows now stay full width with
+  flexible spacers at their ends and a task bar that does not fill. The
+  spacers are removed in a script of their own before the task bar goes
+  back: a position only lands right once the panel has laid out again.

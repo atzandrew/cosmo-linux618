@@ -26,8 +26,9 @@ then `systemctl daemon-reload` for units.
 - `usr/local/bin/cosmo-panel-rotate`, `etc/xdg/autostart/cosmo-panel-rotate.desktop`:
   held upright the screen is 540 px wide and the open windows get no room
   in the panel. While upright the task bar moves to a second row just above
-  the main panel (launcher, tray, clock); in landscape it goes back next to
-  the launcher. Uses Plasma scripting and needs `python3-pyqt6`. The tray
+  the main panel (launcher, tray, clock), and both rows are centred by
+  flexible spacers; in landscape it goes back next to the launcher. Uses
+  Plasma scripting and needs `python3-pyqt6`. The tray
   itself is never moved: a tray made by a script has no applets until
   plasmashell restarts. Widgets cannot be reordered from a script, but one
   added at a position lands there.
