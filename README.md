@@ -49,7 +49,10 @@ camera do not work.
 - USB device mode on the left port; host mode on both ports (automatic on
   the right, selected by hand on the left)
 - microSD
-- Cover display shows time and battery
+- Cover display shows time and battery; with the lid open it is a
+  touchpad, with a tray switch to turn it off (or off only while held
+  upright)
+- Automatic screen rotation (Plasma: Display, Automatic rotation, Always)
 - CPU frequency scaling, CPU idle power-down, thermal limits, RTC
 
 **Known issues**
@@ -63,8 +66,8 @@ camera do not work.
   VoLTE
 - GPS
 - Rear camera
-- Screen rotation (the motion, light and compass sensors have drivers, but
-  the desktop does not use them)
+- Light and compass sensors (they have drivers, but the desktop does not
+  use them)
 - HDMI out, NFC, fingerprint reader
 - Vibration for notifications (the vibrator works; the desktop has no
   haptics support)

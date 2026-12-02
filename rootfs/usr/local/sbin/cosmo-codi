@@ -29,7 +29,12 @@ request (CMD_ST32_SET_LOCK); it is passed on as KEY_PROG2 on a uinput
 device "Cosmo silver key", for the desktop to bind.
 
 Control: write a line to /run/cosmo-codi.cmd ("wake", "time", "battery",
-"usb", "reset", "mouse on|off", "raw <cmd> <hex payload>").
+"usb", "reset", "mouse on|off", "touchpad on|off|auto", "raw <cmd> <hex
+payload>"). The pipe is root:input 0660.
+
+The touchpad has a mode kept in /var/lib/cosmo-codi/touchpad: "on", "off",
+or "auto" (the default), which turns it off while the Cosmo is held upright
+(portrait), when the hand holding it rests on the cover display.
 
 With the lid open the cover display is a touchpad (uinput device "Cosmo
 cover display touchpad"): SET_CODI_STATUS 1, 7, 1 and SET_MOUSE 1, 1 as
@@ -44,6 +49,13 @@ import os, sys, time, struct, select, termios, signal, subprocess, errno, fcntl
 TTY = "/dev/ttyS1"
 RESET_GPIO = "77"
 CTL = "/run/cosmo-codi.cmd"
+PAD_MODE_FILE = "/var/lib/cosmo-codi/touchpad"
+PAD_MODES = ("on", "off", "auto")
+PAD_ACTIVE_FILE = "/run/cosmo-codi.touchpad"   # "on"/"off": what the pad does now
+# Accelerometer counts: about 16400 per g. Portrait when gravity lies mostly
+# along the long side (sensor x); back to landscape only once it clearly lies
+# along the short side (y), so the touchpad does not flicker in between.
+PORTRAIT_MIN = 8000
 # Kernel cosmo-fusb301a: power-cycles the right port while it is the host.
 REPLUG = "/sys/bus/i2c/devices/3-0025/replug"
 BAT = "/sys/class/power_supply/battery"
@@ -515,7 +527,85 @@ def open_ctl():
     except FileNotFoundError:
         pass
     os.mkfifo(CTL, 0o600)
+    try:
+        import grp
+        os.chown(CTL, 0, grp.getgrnam("input").gr_gid)
+        os.chmod(CTL, 0o660)
+    except (KeyError, OSError) as e:
+        log("control pipe stays root only:", e)
     return os.open(CTL, os.O_RDWR | os.O_NONBLOCK)
+
+def accel_dir():
+    base = "/sys/bus/iio/devices"
+    try:
+        for d in os.listdir(base):
+            if read(os.path.join(base, d, "name")) == "bmi160":
+                return os.path.join(base, d)
+    except OSError:
+        pass
+    return None
+
+class PadMode:
+    """Which state the cover touchpad should be in, from the saved mode, the
+    lid and (in "auto") the way the Cosmo is held."""
+    def __init__(self):
+        mode = read(PAD_MODE_FILE, "auto").strip()
+        self.mode = mode if mode in PAD_MODES else "auto"
+        self.accel = accel_dir()
+        self.portrait = False
+        self.sent = None
+
+    def save(self, mode):
+        self.mode = mode
+        try:
+            os.makedirs(os.path.dirname(PAD_MODE_FILE), exist_ok=True)
+            with open(PAD_MODE_FILE, "w") as f:
+                f.write(mode + "\n")
+            os.chmod(PAD_MODE_FILE, 0o644)
+        except OSError as e:
+            log("touchpad mode not saved:", e)
+
+    def held_portrait(self):
+        if self.accel is None:
+            return False
+        try:
+            x = abs(int(read(os.path.join(self.accel, "in_accel_x_raw"), "0")))
+            y = abs(int(read(os.path.join(self.accel, "in_accel_y_raw"), "0")))
+        except ValueError:
+            return self.portrait
+        if self.portrait:
+            if y > x:
+                self.portrait = False
+        elif x > PORTRAIT_MIN and x > 2 * y:
+            self.portrait = True
+        return self.portrait
+
+    def wanted(self, lid_open):
+        if not lid_open or self.mode == "off":
+            return False
+        if self.mode == "on":
+            return True
+        return not self.held_portrait()
+
+def pad_update(link, lid_open, force=False):
+    """Send the touchpad state when it should change (force: send anyway, to
+    re-arm it after the lid-close sequence)."""
+    pm = link.padmode
+    want = pm.wanted(lid_open)
+    if force or want != pm.sent:
+        if want != pm.sent:
+            log("touchpad", "on" if want else "off", "(mode %s)" % pm.mode)
+        if want or pm.sent is not False or force:
+            touchpad(link, want)
+        if want != pm.sent:
+            try:
+                with open(PAD_ACTIVE_FILE + ".new", "w") as f:
+                    f.write("on\n" if want else "off\n")
+                os.chmod(PAD_ACTIVE_FILE + ".new", 0o644)
+                os.replace(PAD_ACTIVE_FILE + ".new", PAD_ACTIVE_FILE)
+            except OSError as e:
+                log("touchpad state not written:", e)
+        pm.sent = want
 
 def control(link, line):
     words = line.split()
@@ -536,6 +626,10 @@ def control(link, line):
         right_usb(link)
     elif words[0] == "mouse" and len(words) == 2 and words[1] in ("on", "off"):
         touchpad(link, words[1] == "on")
+    elif words[0] == "touchpad" and len(words) == 2 and words[1] in PAD_MODES:
+        link.padmode.save(words[1])
+        link.padmode.portrait = False
+        pad_update(link, link.lid_open)
     elif words[0] == "raw" and len(words) >= 2:
         link.send(int(words[1], 0), bytes.fromhex("".join(words[2:])))
     else:
@@ -578,6 +672,8 @@ def keyboard_inhibit(on):
 def main():
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     link = Link()
+    link.padmode = PadMode()
+    link.lid_open = False
     try:
         link.silver = SilverKey()
     except OSError as e:
@@ -608,19 +704,21 @@ def main():
     def lid_changed(closed):
         nonlocal lid_shut
         lid_shut = closed
+        link.lid_open = closed is False
         keyboard_inhibit(closed)
         if closed:
             link.wake()
-            touchpad(link, False)
+            pad_update(link, False, force=True)
         else:
             link.send(INFO_COVER_STATUS, u16(1))
-            touchpad(link, True)
+            pad_update(link, True, force=True)
 
     woke = False
     start = time.monotonic()
     last_bat = None
     next_tick = time.monotonic() + 60
     ctlbuf = b""
+    next_pad = 0.0
     while True:
         fds = [link.fd, ctl] + [f for f in (lid, keys) if f is not None]
         pad = link.pad
@@ -640,7 +738,7 @@ def main():
                 if t == EV_SW and c == SW_LID:
                     lid_events.append(value)
                 elif (t == EV_KEY and c == KEY_PROG3 and value in (0, 1)
-                      and lid_shut is False and pad is not None):
+                      and lid_shut is False and pad is not None and link.padmode.sent):
                     pad.button(BTN_RIGHT, value)
                 elif (t == EV_KEY and c == KEY_PROG3 and value == 1
                       and lid_shut and call is not None and link.calls is not None):
@@ -662,7 +760,7 @@ def main():
                 lid_changed(closed)
         if keys is not None and keys in r:
             for value in events(keys, EV_KEY, KEY_PROG1):
-                if lid_shut is False and pad is not None:
+                if lid_shut is False and pad is not None and link.padmode.sent:
                     if value in (0, 1):
                         pad.button(BTN_LEFT, value)
                 elif (value == 1 and call is not None and call[1] == MM_RINGING_IN
@@ -687,6 +785,10 @@ def main():
                 line, ctlbuf = ctlbuf.split(b"\n", 1)
                 control(link, line.decode("utf-8", "replace"))
         now = time.monotonic()
+        if woke and lid_shut is False and link.padmode.mode == "auto" \
+                and now >= next_pad:
+            next_pad = now + 1
+            pad_update(link, True)
         if link.calls is not None and now >= next_call:
             next_call = now + 1
             call = link.calls.current()
@@ -709,15 +811,16 @@ def main():
         if not woke and now - start > 3:
             link.wake()
             right_usb(link)
+            link.lid_open = lid_shut is False
             if lid_shut is False:
                 link.send(INFO_COVER_STATUS, u16(1))
-                touchpad(link, True)
+                pad_update(link, True, force=True)
             woke = True
         if now >= next_tick:
             next_tick = now + 60
             link.send(INFO_DATETIME, time_payload())
-            if lid_shut is False:
-                touchpad(link, True)    # re-arm: the lid-close sequence turns it off
+            if lid_shut is False and link.padmode.sent:
+                pad_update(link, True, force=True)  # re-arm: the lid-close sequence turns it off
             bat = battery_payload()
             if bat != last_bat:
                 link.send(INFO_BATTERY_LEVEL, bat)

@@ -11,6 +11,18 @@ then `systemctl daemon-reload` for units.
 - `usr/local/bin/cosmo-power` (+ `reboot`, `shutdown`, `poweroff`, `halt`
   links), `etc/sudoers.d/cosmo-power` (mode 0440): any user may reboot or
   power off without a password.
+- `etc/udev/rules.d/61-cosmo-accel-mount.rules`,
+  `etc/udev/rules.d/81-cosmo-accel-poll.rules`: automatic screen rotation.
+  The first gives iio-sensor-proxy the BMI160 mount matrix (landscape is
+  normal, as Plasma sees the panel), the second makes it poll the sensor
+  (it has no trigger, so the buffered driver never starts). Set Plasma's
+  Automatic rotation to Always. After iio-sensor-proxy restarts, KWin does
+  not claim the sensor again until that setting is changed and set back.
+- `usr/local/bin/cosmo-touchpad-tray`, `etc/xdg/autostart/cosmo-touchpad-tray.desktop`,
+  `usr/local/bin/cosmo-touchpad`: tray icon and command for the cover
+  display touchpad: off, on, or auto (off while held upright). Needs
+  `python3-pyqt6`. The mode is kept by cosmo-codi in
+  `/var/lib/cosmo-codi/touchpad`; the control pipe is group `input`.
 - `usr/local/sbin/cosmo-power-key`, `etc/systemd/system/cosmo-power-key.service`
   (enabled), `etc/systemd/logind.conf.d/cosmo-power-key.conf`: hold the power
   (Esc) key 4 s = clean power off; a tap is Esc; logind ignores power keys. Needs mt6358-keys on.
@@ -38,7 +50,8 @@ then `systemctl daemon-reload` for units.
   `usr/share/dbus-1/services/org.mobian_project.CallAudio.service`:
   CallAudio stand-in on the session bus.
 - `usr/local/sbin/cosmo-codi`, `etc/systemd/system/cosmo-codi.service`
-  (+ `.d/priority.conf`): cover display link with calls on the cover.
+  (+ `.d/priority.conf`): cover display link with calls on the cover and the
+  cover touchpad (see the tray switch above).
 - `usr/local/sbin/cosmo-esim`, `usr/local/lib/cosmo-lte/aw6302.py`: eSIM
   through the AW6302 SIM switch (needs `lpac`). `usr/local/sbin/cosmo-imei`:
   show the IMEIs.

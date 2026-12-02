@@ -4668,3 +4668,19 @@ With a KT SIM on the SSD2092 unit:
   deleted from ModemManager.
 Open: secondary mic when held upside down, early wakes (R12 0x100/0x101),
 battery cost of keeping the modem up, VoLTE.
+
+## 2026-12-02: automatic rotation, cover touchpad switch
+
+- Rotation: iio-sensor-proxy picked its buffered driver for the BMI160 and
+  failed every claim (no trigger), so no orientation ever reached KWin. A
+  udev rule now selects the polling driver. The mount matrix makes the lid
+  open landscape pose "normal": Plasma takes the panel as landscape, and a
+  matrix built with portrait as normal turned every pose by 90 degrees.
+  Checked upright both ways and lid open. KWin does not claim the sensor
+  again after iio-sensor-proxy restarts; toggling Automatic rotation does.
+- Cover touchpad: held upright, the hand rests on the cover display and the
+  pointer jumps. cosmo-codi now keeps a mode (on, off, auto: off while held
+  upright, from the accelerometer with hysteresis), turns the cover keys'
+  mouse buttons off with it, and writes the live state to
+  `/run/cosmo-codi.touchpad`. A tray icon (PyQt6) shows that state, toggles
+  on click and confirms with the Plasma OSD.
