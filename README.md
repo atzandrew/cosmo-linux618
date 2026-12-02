@@ -50,7 +50,6 @@ do not work yet; use Wi-Fi. GPS and the rear camera do not work either.
 - CPU frequency scaling, CPU idle power-down, thermal limits, RTC
 
 **Known issues**
-- After sleep, the right USB-C port may stop working until a restart.
 - USB power output on the left port stops after the first sleep.
 - Wi-Fi is switched off during sleep and back on at wake.
 - The bootloader shows its orange-state warning at every boot.
