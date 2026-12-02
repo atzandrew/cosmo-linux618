@@ -1,0 +1,123 @@
+#!/usr/bin/python3
+"""Rearrange the Plasma panel when the screen turns.
+
+Held upright, the screen is only 540 px wide and the bottom panel has no room
+left for open windows. Held upright, the task bar moves to a second row of
+its own, just above the main panel, with the whole width for open windows;
+the launcher, tray and clock stay in the bottom row. In landscape it goes
+back next to the launcher.
+
+Usage: cosmo-panel-rotate            watch the screen and follow it
+       cosmo-panel-rotate portrait   apply once
+       cosmo-panel-rotate landscape  apply once
+"""
+import sys
+from PyQt6.QtCore import QTimer
+from PyQt6.QtDBus import QDBusConnection, QDBusInterface
+from PyQt6.QtGui import QGuiApplication
+
+# The system tray cannot move: a tray made by a script comes up without its
+# applets (battery, network, volume) until plasmashell restarts. So the tray
+# and the clock stay at the bottom and only the task bar moves; its one
+# setting is the list of pinned launchers. A widget added with a position
+# lands at that spot, which puts the task bar back next to the launcher.
+COMMON = r"""
+// "top" is the task bar's own panel while upright. It sits at the bottom
+// edge too, stacked above the main panel, so the screen shows two rows.
+var bottom = null, top = null;
+panels().forEach(function (p) {
+  if (p.readConfig("cosmoPortrait") == "1") top = p;
+  else if (p.location == "bottom" && !bottom) bottom = p;
+});
+function moveTasks(from, to, x) {
+  var launchers = null;
+  from.widgets().forEach(function (w) {
+    if (w.type != "org.kde.plasma.icontasks") return;
+    w.currentConfigGroup = ["General"];
+    launchers = w.readConfig("launchers");
+    w.remove();
+  });
+  if (launchers === null) return;
+  // Read back as one comma-joined string; the applet wants a list.
+  if (typeof launchers == "string") launchers = launchers ? launchers.split(",") : [];
+  var t = to.addWidget("org.kde.plasma.icontasks", x, 0, 200, to.height);
+  t.currentConfigGroup = ["General"];
+  t.writeConfig("launchers", launchers);
+}
+"""
+
+PORTRAIT = COMMON + r"""
+if (bottom && !top) {
+  top = new Panel;
+  top.location = "bottom";
+  top.height = bottom.height;
+  top.floating = false;
+  top.writeConfig("cosmoPortrait", "1");
+  moveTasks(bottom, top, 0);
+  // A floating panel leaves a gap under the stacked row; flat while upright.
+  bottom.writeConfig("cosmoFloating", bottom.floating ? "1" : "0");
+  bottom.floating = false;
+}
+"""
+
+LANDSCAPE = COMMON + r"""
+if (bottom && top) {
+  moveTasks(top, bottom, bottom.height + 2);
+  top.remove();
+  bottom.floating = bottom.readConfig("cosmoFloating") != "0";
+}
+"""
+
+
+def apply(mode):
+    shell = QDBusInterface("org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell",
+                           QDBusConnection.sessionBus())
+    if not shell.isValid():
+        return False
+    reply = shell.call("evaluateScript", PORTRAIT if mode == "portrait" else LANDSCAPE)
+    if reply.errorMessage():
+        print("plasmashell:", reply.errorMessage(), file=sys.stderr)
+        return False
+    return True
+
+
+class Watcher:
+    def __init__(self, app):
+        self.screen = app.primaryScreen()
+        self.done = None
+        self.timer = QTimer(singleShot=True, interval=700)
+        self.timer.timeout.connect(self.settle)
+        self.screen.geometryChanged.connect(lambda _g: self.timer.start())
+        app.primaryScreenChanged.connect(self.rescreen)
+        self.timer.start()
+
+    def rescreen(self, screen):
+        self.screen = screen
+        screen.geometryChanged.connect(lambda _g: self.timer.start())
+        self.timer.start()
+
+    def settle(self):
+        g = self.screen.geometry()
+        mode = "portrait" if g.height() > g.width() else "landscape"
+        if mode == self.done:
+            return
+        if apply(mode):
+            self.done = mode
+        else:
+            self.timer.start(3000)  # plasmashell not up yet
+
+
+def main():
+    app = QGuiApplication(sys.argv)
+    app.setDesktopFileName("cosmo-panel-rotate")
+    if len(sys.argv) > 1:
+        if not apply(sys.argv[1]):
+            sys.exit(1)
+        QTimer.singleShot(500, app.quit)
+        sys.exit(app.exec())
+    w = Watcher(app)  # noqa: F841
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

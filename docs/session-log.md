@@ -4684,3 +4684,15 @@ battery cost of keeping the modem up, VoLTE.
   mouse buttons off with it, and writes the live state to
   `/run/cosmo-codi.touchpad`. A tray icon (PyQt6) shows that state, toggles
   on click and confirms with the Plasma OSD.
+- Panel in portrait: 540 px wide, and the launcher, pinned apps, tray and
+  clock left the open windows a few pixels each. Tried and dropped: moving
+  the tray and clock to a top panel (a scripted tray comes up without its
+  applets until plasmashell restarts) and two panels side by side on the
+  bottom edge (Plasma stacks them instead). Kept: `cosmo-panel-rotate`
+  watches the screen and, while upright, moves only the task bar into a
+  panel of its own, which Plasma stacks above the main one, so the bottom
+  shows two rows; the main panel stops floating while upright so the rows
+  meet. Back in landscape the task bar is added at the launcher's side
+  (a widget added with a position lands there; AppletOrder cannot be
+  changed from a script). On this unit the pager and the show-desktop
+  button were also removed (one virtual desktop).

@@ -23,6 +23,14 @@ then `systemctl daemon-reload` for units.
   display touchpad: off, on, or auto (off while held upright). Needs
   `python3-pyqt6`. The mode is kept by cosmo-codi in
   `/var/lib/cosmo-codi/touchpad`; the control pipe is group `input`.
+- `usr/local/bin/cosmo-panel-rotate`, `etc/xdg/autostart/cosmo-panel-rotate.desktop`:
+  held upright the screen is 540 px wide and the open windows get no room
+  in the panel. While upright the task bar moves to a second row just above
+  the main panel (launcher, tray, clock); in landscape it goes back next to
+  the launcher. Uses Plasma scripting and needs `python3-pyqt6`. The tray
+  itself is never moved: a tray made by a script has no applets until
+  plasmashell restarts. Widgets cannot be reordered from a script, but one
+  added at a position lands there.
 - `usr/local/sbin/cosmo-power-key`, `etc/systemd/system/cosmo-power-key.service`
   (enabled), `etc/systemd/logind.conf.d/cosmo-power-key.conf`: hold the power
   (Esc) key 4 s = clean power off; a tap is Esc; logind ignores power keys. Needs mt6358-keys on.
