@@ -282,7 +282,17 @@ class Phone(Gtk.Application):
             act.connect("activate", cb)
             self.add_action(act)
         self.hold()                 # stay up with no window (started by the user service)
-        GLib.timeout_add(500, self.poll)
+        # Driven by ModemManager's call signals (CallAdded, CallDeleted, a
+        # call's StateChanged); a slow poll catches anything missed, such as
+        # ModemManager restarting. Polling twice a second cost ~1.6 % CPU.
+        for iface in (MM_VOICE, MM_CALL):
+            self.system.signal_subscribe(MM, iface, None, None, None,
+                                         Gio.DBusSignalFlags.NONE, self.on_mm_signal)
+        self._soon = 0
+        GLib.timeout_add_seconds(10, self.poll)
+        if os.environ.get("COSMO_PHONE_FAKE"):
+            GLib.timeout_add(500, self.poll)
+        GLib.idle_add(lambda: (self.poll(), False)[1])
         GLib.timeout_add(1000, self.tick)
 
     def do_activate(self):
@@ -314,37 +324,75 @@ class Phone(Gtk.Application):
         if self.busy:
             return True
         self.busy = True
-        self.system.call(MM, MM_PATH, "org.freedesktop.DBus.ObjectManager",
-                         "GetManagedObjects", None, GLib.VariantType("(a{oa{sa{sv}}})"),
-                         Gio.DBusCallFlags.NONE, 2000, None, self.polled)
+        # The whole ModemManager tree is read only every 10 s (to find the
+        # voice modem again after a restart); in between only the modem's
+        # Calls property. Reading the whole tree twice a second cost real CPU
+        # and kept the bus busy (2026-12-02).
+        now = time.monotonic()
+        if self.voice_modem and now - getattr(self, "_tree_at", 0) < 10:
+            self.system.call(MM, self.voice_modem, "org.freedesktop.DBus.Properties", "Get",
+                             GLib.Variant("(ss)", (MM_VOICE, "Calls")),
+                             GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE, 2000, None,
+                             self.got_calls)
+        else:
+            self._tree_at = now
+            self.system.call(MM, MM_PATH, "org.freedesktop.DBus.ObjectManager",
+                             "GetManagedObjects", None,
+                             GLib.VariantType("(a{oa{sa{sv}}})"),
+                             Gio.DBusCallFlags.NONE, 2000, None, self.polled)
         return True
+
+    def on_mm_signal(self, *_x):
+        if not self._soon:                  # coalesce bursts of signals
+            self._soon = GLib.timeout_add(150, self._poll_soon)
+
+    def _poll_soon(self):
+        self._soon = 0
+        self.poll()
+        return False
+
+    def got_calls(self, bus, res):
+        self.busy = False
+        try:
+            calls = bus.call_finish(res).unpack()[0]
+        except GLib.Error:
+            self.voice_modem = None             # modem gone: re-read the tree next time
+            self._tree_at = 0
+            if self.call is not None:
+                self.show(None)
+            return
+        self.scan(self.voice_modem, calls)
 
     def polled(self, bus, res):
         self.busy = False
         try:
             objs = bus.call_finish(res).unpack()[0]
         except GLib.Error:
-            if self.call is None:
-                return
-            objs = {}               # ModemManager gone: the call is gone too
-        # The call list lives on the modem's Voice interface; the call objects
-        # are not in the object manager, so each is read on its own.
-        best = None
+            self.voice_modem = None
+            if self.call is not None:
+                self.show(None)             # ModemManager gone: the call is gone too
+            return
         self.voice_modem = None
+        calls = []
         for mpath, ifaces in objs.items():
-            if MM_VOICE not in ifaces:
-                continue
-            self.voice_modem = self.voice_modem or mpath
-            for cpath in ifaces[MM_VOICE].get("Calls", []):
-                c = self.call_props(cpath)
-                if c and c[1] in LIVE and (best is None or RANK[c[1]] < RANK[best[1]]):
-                    best = c
-                elif c and c[1] == TERMINATED:
-                    # ModemManager keeps ended calls until a client deletes
-                    # them (GNOME Calls did); the history file has them now.
-                    self.system.call(MM, mpath, MM_VOICE, "DeleteCall",
-                                     GLib.Variant("(o)", (cpath,)), None,
-                                     Gio.DBusCallFlags.NONE, 5000, None, None)
+            if MM_VOICE in ifaces and self.voice_modem is None:
+                self.voice_modem = mpath
+                calls = ifaces[MM_VOICE].get("Calls", [])
+        self.scan(self.voice_modem, calls)
+
+    def scan(self, mpath, calls):
+        # The call objects are not in the object manager; each is read on its own.
+        best = None
+        for cpath in calls:
+            c = self.call_props(cpath)
+            if c and c[1] in LIVE and (best is None or RANK[c[1]] < RANK[best[1]]):
+                best = c
+            elif c and c[1] == TERMINATED and mpath:
+                # ModemManager keeps ended calls until a client deletes them
+                # (GNOME Calls did); the history file has them now.
+                self.system.call(MM, mpath, MM_VOICE, "DeleteCall",
+                                 GLib.Variant("(o)", (cpath,)), None,
+                                 Gio.DBusCallFlags.NONE, 5000, None, None)
         self.show(best)
 
     def call_props(self, cpath):
@@ -922,6 +970,10 @@ class Phone(Gtk.Application):
             self.send_notification("missed-%d" % int(rec["t"]), n)
 
     def tick(self):
+        if self.call and self.call[0] != "/fake":
+            self.poll()                     # one property read a second during a call
+        elif self.ended_at:
+            self.show(None)                 # closes the card 2 s after the end
         if self.win and self.active_since is not None and self.call:
             self.timer.set_text(duration(time.monotonic() - self.active_since))
         elif self.win and self.call:

@@ -53,6 +53,13 @@ SSD2092 board DTB (pull request 3). It is not part of this change.
 - **The modem moves the data bearer** to a new CCMNI index at every
   reconnect (RPC 0x400d); the driver follows it on `ccmni0` through the
   whole stock table (21 indexes).
+- **Limit NetworkManager's retries** on the mobile connection
+  (`nmcli c modify <connection> connection.autoconnect-retries 5`; after
+  five failures NetworkManager waits five minutes). With unlimited retries
+  a modem that refuses every new PDN (CME 3843/4355, seen after a night of
+  CSFB calls) was asked about 31600 times in two hours, which kept the bus
+  busy and drained the battery. `cosmo-lte` restarts the modem when it sees
+  that pattern.
 - **No callaudiod, no GNOME Calls.** Call audio never goes through the sound
   server. During a call cosmo-voice suspends the PipeWire ALSA sinks, so the
   codec back end gets the call's 8 kHz parameters instead of the ringtone's

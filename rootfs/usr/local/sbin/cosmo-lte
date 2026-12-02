@@ -225,6 +225,32 @@ def modem_trouble():
     return None
 
 
+def pdn_stuck():
+    """The modem refusing every new PDN (MODE=mm).
+
+    After a night of CSFB calls and reconnects the modem answered every
+    AT+EAPNACT with CME 3843 or 4355 (2026-12-02 08:19): ModemManager and
+    NetworkManager retried about 31600 times in two hours, the bus and the
+    battery went with it, and only a modem restart cleared it. Restart when
+    the last 10 minutes hold 5 such failures, no mobile connection is up and
+    no call is in progress."""
+    try:
+        r = subprocess.run(["journalctl", "-q", "-o", "cat", "-u", "ModemManager",
+                            "--since", "-10min"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    fails = len(re.findall(r"couldn't connect bearer: .*error: (?:3843|4355)", r.stdout))
+    if fails < 5:
+        return None
+    up = sh("nmcli", "-t", "-f", "TYPE,STATE", "c", "show", "--active", quiet=True)
+    if re.search(r"^gsm:activated$", up, re.M):
+        return None
+    calls = sh("mmcli", "-m", "any", "--voice-list-calls", quiet=True)
+    if re.search(r"/Call/\d+ .*\((?!terminated)", calls):
+        return None
+    return "modem refuses new PDNs (%d x CME 3843/4355 in 10 min)" % fails
+
+
 # ---------------------------------------------------------------- AT port
 
 class AT:
@@ -510,9 +536,13 @@ def session(first):
             # ModemManager owns the AT port and NetworkManager the connection;
             # this daemon only keeps the modem powered and healthy.
             status("modem up", mode="ModemManager")
+            last_pdn_check = time.monotonic()
             while not stopping:
                 time.sleep(5)
                 trouble = modem_trouble()
+                if not trouble and time.monotonic() - last_pdn_check >= 60:
+                    last_pdn_check = time.monotonic()
+                    trouble = pdn_stuck()
                 if trouble:
                     log("restart:", trouble)
                     return
