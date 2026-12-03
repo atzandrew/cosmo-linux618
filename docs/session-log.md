@@ -4717,3 +4717,55 @@ own processes works with `--all-user -e cpu-clock:u -g --user-callchains`).
 - Tool note: mm-quiet.sh's GPU watchdog reads panfrost fdinfo engine times,
   which stay 0 unless .../13040000.gpu/profiling = 1 (root); on the Cosmo it
   killed a healthy run after 80 s. Firefox was rerun without it (mm-ff.sh).
+
+## 2026-12-02: USB ports after sleep; left-port host brown-out (OT1)
+
+- Right port (hj4): Apple keyboard with hub, host role, three lid-close
+  deep sleeps: back after each wake (xhci "lost power in sleep, re-init",
+  devices reset in place), no "HC died". README known issue removed.
+- Left port (hj4), host by hand: host role first, then plug in -> works
+  and survives three deep sleeps in host role. The "left VBUS stops after
+  the first sleep" known issue is not reproduced as written.
+- Left port failures: (a) keyboard already plugged in, then host role ->
+  board powers off within ~0.5 s (twice; live capture: last poll 0.5 s
+  after the role write, charger still offline, no uevent; the
+  charger-buzz then fires as the board goes down); (b) one device-role
+  deep sleep, host role, then plug in -> powers off; (c) after several
+  sleeps (right-port host in between) host role gave no VBUS at all.
+- Stock (Gemian 4.4 mt6370_pmu_charger.c mt6370_enable_otg, 2151-2280):
+  hidden mode unlocked (0x07..0x0A = 96 69 C3 3C), OTG OC 500 mA,
+  LG_CONTROL 0x33 = 0x7C ("slow low side MOS gate driver slew rate for
+  decline VBUS noise"; 0x73 when leaving), OPA_MODE, 20 ms, read back,
+  CHGHIDDENCTRL6 0x35 = 0x00 (0x0F when leaving). WDT only with en_wdt
+  (commented out in the Cosmo DTS). Nothing OTG-specific in suspend.
+  Ours (mainline regulator) only set OPA_MODE.
+
+### ot1 pre-flash check
+
+- Change vs hj4: mt6370-charger OTG regulator enable/disable follow stock
+  mt6370_enable_otg (0x133 slew, 0x135 workaround, 20 ms + read back,
+  hidden mode locked again after). Nothing else.
+- Release 6.18.58-cosmo-ot1 (own module tree, installed on the rootfs).
+  Built on Dragon; image = hj4's ramdisk + cmdline (repack reproduces
+  hj4-boot.img byte for byte). Image.gz-dtb bb2bc380..., ot1-boot.img
+  SHA256 5910b8902fcade56ba9d0dab633d7d691508645a2cb83b67ca97421f19e77db1
+- Risk flags: MT6370 charger/boost registers, written only when the left
+  port is switched to host by hand; boot does not run the new code.
+  Not keyboard input, reset, watchdog, PMIC keys or panel.
+- Escapes (observed): power-key reset, watchdog; short power press
+  restarts after a brown-out (observed today). Rollback: hj4-boot.img.
+- Pass: (1) keyboard plugged in, then host role -> keyboard works, no
+  power-off; (2) one device-role sleep, host role, plug in -> works.
+
+### ot1 result (2026-12-02): PASS
+
+- Flashed ot1-boot.img (5910b890...), boots 6.18.58-cosmo-ot1, 75 modules.
+- (1) Keyboard plugged in, then host role: hub + keyboard enumerate in
+  ~1 s, board stays on, keyboard types (hj4: power-off twice).
+- (2) Device role, s2idle sleep, host role, plug in: types.
+- (2b) Device role, deep sleep (16:14:37-16:15:57), host role, plug in:
+  types (hj4: power-off).
+- Not retested: host role giving no VBUS at all after several sleeps with
+  right-port host use in between (hj4, first boot of the day).
+- Seen on the way: one lid-close sleep was s2idle with mem_sleep [deep];
+  cause not found.
