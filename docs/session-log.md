@@ -4833,3 +4833,43 @@ install for such a unit: `docs/ssd2092.md`.
   the probe-order race is not checked (module load order is the likely
   difference). The mtk_dsi.c change is NOT tested on an NT36672 unit.
   Sleep, rotation and the cover display are not tested on this unit.
+
+## 2026-12-04: PR #3 (SSD2092) + PR #4 (lower cover key) on an NT36672 unit
+
+Test branch `test-pr3-pr4` (main 1d1c80c + PR #4 50261f2 + PR #3
+86a7157, both from yangzepa; session-log conflicts resolved by keeping
+both entries). Review before the build: whole-file deltas (mtk_dsi.c,
+touchscreen Kconfig/Makefile, ASoC files not included here) diffed
+against build/src; only the described lines differ.
+
+Pre-flash check (explicit yes given before flashing):
+- Change: mtk_dsi_probe requests the DSI IRQ before
+  mipi_dsi_host_register (display path); gpio-keys key-cover-lower on
+  GPIO11 (KEY_PROG3, not a wakeup source); new config
+  DRM_PANEL_COSMO_SSD2092=m and TOUCHSCREEN_COSMO_SSD2092=m (not probed:
+  the default DTB names neither); initramfs cosmo.scratch= / cosmo.root=
+  (inactive unless set; default path unchanged).
+- Risk flags: display path (DSI probe order); initramfs tripwire code
+  edited (argument handling only).
+- Escapes: power-key reset (observed 2026-10-25, PMIC keys untouched,
+  build-boot-img check passed); watchdog reset (observed 2026-10-25,
+  untouched); tripwire to rescue (observed try20, default unchanged).
+- No dedicated watchdog-test boot: the new key is a gpio-keys entry, not
+  keyboard input or the PMIC keys.
+
+Build: KLOCAL=-pr34, release 6.18.58-cosmo-pr34, appended DTB
+mt6771-cosmo-communicator (default). Image.gz-dtb 7e249000...,
+pr34-boot.img 3d8aca03f9951dda607d4c5c6889998464a6a2f02d7360660b71ea4237a824bf.
+Modules installed to /usr/lib/modules/6.18.58-cosmo-pr34 (374, depmod).
+
+Result on the NT36672 unit: PASS.
+- Boots 6.18.58-cosmo-pr34; panel-cosmo-nt36672 "panel on" at 3.44 s; no
+  "Wait DSI IRQ" or DCS errors; kernel error/fail line count 15 vs 14 on
+  the previous ot1 boot.
+- Lower cover button: two presses read on event2 as EV_KEY 202
+  (KEY_PROG3) 1/0, 1/0; nothing else.
+- Lid sleep: deep, 14:20:24 -> 14:21:09; "panel off, bias off" and
+  sleep-guard "panel bias off (vpos 0 vneg 0)" before sleep; panel on and
+  picture back after wake.
+- Not tested here: the SSD2092 parts (no such unit), the locked-LK /
+  stock-dtbo path, cosmo.scratch= and cosmo.root=.
