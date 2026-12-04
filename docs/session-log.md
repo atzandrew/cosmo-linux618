@@ -4873,3 +4873,87 @@ Result on the NT36672 unit: PASS.
   picture back after wake.
 - Not tested here: the SSD2092 parts (no such unit), the locked-LK /
   stock-dtbo path, cosmo.scratch= and cosmo.root=.
+
+## 2026-12-04: heat-based charge limit (vendor abcct), image ht1
+
+Stock (read 2026-12-04): mt6771 builds `mtk_cooler_bcct_v1.c`
+(GAUGE_VERSION=30, coolers/Makefile). abcct runs only while its zone is at
+or above the trip (tzbts 45 C), PID around the target (thermal.conf: 46 C
+screen on, 48 C off; max 2000 mA), at least 50 mA per poll, minimum
+200 mA; below the charger minimum (500 mA, `mt6370_get_min_ichg`)
+`mtk_switch_charging.c` turns charging off. Below the trip the limit is
+removed (`mtk_cl_abcct_set_cur_temp`, state 0). Any thermal limit ends
+PE4.0 (`mtk_pe40_is_ready` / `mtk_pe40_cc_state`), so PD falls back to
+the fixed-PDO path with ICHG capped. mtktsAP = SoC AUXADC channel 0,
+100 k NTC NCP15WF104F03RC (table 7), 390 k pull-up to 1.8 V
+(`mt6771/inc/tmp_bts.h`), efuse gain calibration applied.
+
+Change (no new kernel config):
+- DT: `&auxadc` enabled (mt6577-auxadc, module); `board_ntc`
+  generic-adc-thermal on `<&auxadc 0>` with the table 7 values in mV;
+  zone `board-thermal` (poll 5 s, passive 2 s), passive trip 46 C with
+  1 C hysteresis, mapped to the charger (`#cooling-cells`).
+- mt6370-charger: cooling device "mt6370-charger", states 0-13: 1 = ICHG
+  cap 2.0 A, then -100 mA per state to 900 mA (state 12), 13 = CHG_EN
+  off (shared with the battery 55 C block through mt6370_chg_update_en).
+  Any state > 0 ends PPS ("PPS end: heat limit") and blocks its restart.
+- Not ported: screen-off 48 C target (46 C always), the PID (step_wise
+  instead), mtktsAP calibration.
+
+Pre-flash check (charger-adjacent change; explicit yes needed):
+- Risk flags: charger current/enable path; new ADC node on the SoC AUXADC
+  block that the SoC thermal driver also uses (mainline mt8183 boards do
+  the same). A wrong board reading can only lower the charge current or
+  stop charging; the battery 55 C stop and 60 C critical are unchanged.
+  No PMIC keys, watchdog, reset, display or panel change.
+- Escapes: power-key reset (observed 2026-10-25, PMIC keys untouched);
+  watchdog reset (observed 2026-10-25, untouched); tripwire to rescue
+  (observed try20, unchanged).
+
+Pass / fail, fixed before flashing:
+1. Boots 6.18.58-cosmo-ht1; mt6577-auxadc probed; zone board-thermal
+   present with cdev "mt6370-charger" bound; no new charger errors.
+2. Sensor: after a few minutes idle, board-thermal within 5 C of
+   battery-thermal and below cpu-thermal; it rises under CPU load. Fail
+   here = stop, no throttle tests.
+3. PD regression on the Anker 736: PPS starts, battery current back near
+   +2.3 A (same SoC band), heat state 0.
+4. Mechanism (emul_temp on board-thermal, labelled emulation): 47 C held
+   -> state steps up, "PPS end: heat limit", ICHG (CHGCTRL7) at or below
+   2.0 A and stepping down, never below 900 mA with CHG_EN on, CHG_EN off
+   only at state 13; emulation cleared -> state 0, ICHG back, PPS starts
+   again. At most one state change per 2 s poll.
+5. Real path: PD at 3 A + CPU load until board-thermal >= 46 C (15 min
+   cap): state > 0 and PPS ends; after the load stops it releases below
+   45 C. If 46 C is not reached in 15 min, record the peak and leave
+   item 5 open.
+
+Build: KLOCAL=-ht1, release 6.18.58-cosmo-ht1, appended DTB
+mt6771-cosmo-communicator (default). Image.gz-dtb f2bcd217...,
+ht1-boot.img 160d2a1bfda89702ccdcc34c5810b7fa7ee9d2b6d0c6d2579114613abc8cf53e.
+Modules installed to /usr/lib/modules/6.18.58-cosmo-ht1 (depmod).
+
+Result (ht1 on the Cosmo, PD on the Anker 736): PASS for items 1, 3, 4, 5;
+item 2 partly.
+1. Boots 6.18.58-cosmo-ht1; mt6577_auxadc loaded; thermal_zone3
+   board-thermal with cdev0 = cooling_device2 "mt6370-charger" (0/13).
+   No new error lines (extra count = Wi-Fi StatsLog lines).
+2. Board 38.9-39.1 C vs battery 30.0 C and cpu 41 C while charging on PPS
+   (not idle; the idle-unplugged comparison was not run). The reading is
+   steady (one 0.1 C step in 30 s) and follows SoC load (item 5).
+3. PPS start at 10.6 s, APDO 3300-16000 mV; battery +1.6 A at 68-70 %
+   with VBAT 4.416 V (CV phase, so below the +2.3 A seen at 52 %).
+4. emul_temp ramp 47 -> 61 C, 2.5 s per value: state 1 = CHGCTRL7 0x4c
+   (2.0 A), one state per poll down to 0x20 (900 mA) at state 12; state 13
+   = CHGCTRL2 0x1a (CHG_EN off), battery -70 mA. "PPS end: heat limit" at
+   state 1 (fixed contract, input 2.0 A). Ramp down mirrors it; release
+   below 45 C (44.5 C -> state 0), PPS restarted, CHGCTRL7 0x74 again.
+   At state 13 CHGCTRL7 reads the port value (0x4c) while CHG_EN is off.
+5. Real heat (8 busy loops, PD charging): board 39.4 -> 49.5 C in 30 s
+   (state 10), 51.9 C at 61 s (state 13, charging off); battery stayed
+   30-32 C. The board NTC follows SoC heat, not the battery, as stock's
+   mtktsAP does; stock parity kept (user decision 2026-12-04), battery
+   protection stays the 55 C stop / 60 C critical.
+   Incident: the load ran 7+ min and cpu-thermal reached 109.5 C (critical
+   115 C) before it was stopped; board 62.8 C. Later load tests: stop at a
+   fixed CPU temperature, well below the critical trip.

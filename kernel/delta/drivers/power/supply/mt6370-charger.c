@@ -26,6 +26,10 @@
  *    -10 C and resumes below 50 C / at >= 0 C (vendor mtk_charger.c
  *    charger_check_status, DT max/min_charge_temperature*). A failed
  *    reading also stops charging.
+ *  - Heat-based charge limit (vendor abcct, mtk_cooler_bcct_v1.c): the
+ *    charger is a cooling device for the board-NTC zone. A limit caps
+ *    ICHG at 2.0 A, then lower in 100 mA steps to 900 mA, then turns
+ *    charging off, and ends PPS while it lasts (see MT6370_COOL_*).
  *  - USB PD PPS on the left port (vendor PE4.0, mtk_pe40_intf.c, single
  *    charger), when "cosmo,pd-port" points at the TCPC: see
  *    mt6370_pe40_dwork_func(). On a fixed PD contract the input current
@@ -165,6 +169,8 @@ struct mt6370_priv {
 	int pe40_floor_mv;	/* last step-up for MIVR: no lower than this */
 	u32 pe40_mivr_save;
 	u32 pd_aicr_cap;	/* fixed PD contract current, 0 = none */
+	/* Cosmo: heat-based charge limit (vendor abcct), under policy_lock */
+	unsigned long cool_state;
 };
 
 /* Vendor values, docs/power-stock.md */
@@ -184,6 +190,20 @@ struct mt6370_priv {
 #define MT6370_COSMO_COLD_STOP		(-10000)
 #define MT6370_COSMO_COLD_RESUME	0
 #define MT6370_COSMO_TEMP_POLL_MS	10000
+
+/*
+ * Heat-based charge limit, vendor abcct (mtk_cooler_bcct_v1.c, stock
+ * thermal.conf clabcct: maximum 2000 mA). State 0 = no limit; state 1
+ * caps ICHG at 2.0 A, each further state 100 mA less down to 900 mA (the
+ * lowest ICHG mainline sets); the last state turns charging off, as the
+ * vendor does when the limit falls below the charger minimum
+ * (mtk_switch_charging.c). Any limit ends PPS (vendor mtk_pe40_is_ready).
+ */
+#define MT6370_COOL_ICHG_TOP		2000000
+#define MT6370_COOL_ICHG_STEP		100000
+#define MT6370_COOL_ICHG_STATES		((MT6370_COOL_ICHG_TOP - \
+					  900000) / MT6370_COOL_ICHG_STEP + 1)
+#define MT6370_COOL_MAX_STATE		(MT6370_COOL_ICHG_STATES + 1)
 
 /* Vendor PE4.0 values (mtk_pe40_intf.c, mt6771.dts charger node) */
 #define MT6370_PE40_MAX_MV		11000	/* PE40_MAX_VBUS */
@@ -415,15 +435,30 @@ static void mt6370_chg_apply_port_limits(struct mt6370_priv *priv)
 	ichg = max_t(u32, ichg, MT6370_COSMO_ICHG_DEFAULT);
 
 set_limits:
+	/* Heat limit; the off state is handled by mt6370_chg_update_en() */
+	if (priv->cool_state && priv->cool_state <= MT6370_COOL_ICHG_STATES)
+		ichg = min_t(u32, ichg, MT6370_COOL_ICHG_TOP -
+			     (priv->cool_state - 1) * MT6370_COOL_ICHG_STEP);
+
 	ret = mt6370_chg_field_set(priv, F_IAICR, aicr);
 	if (!ret)
 		ret = mt6370_chg_field_set(priv, F_ICHG, ichg);
 	if (ret)
 		dev_err(priv->dev, "Failed to set port limits: %d\n", ret);
 	else
-		dev_info(priv->dev, "port type %d%s: input %u uA, charge %u uA\n",
+		dev_info(priv->dev, "port type %d%s: input %u uA, charge %u uA%s\n",
 			 priv->attach ? priv->psy_usb_type : -1,
-			 priv->nonstd ? " (non-standard)" : "", aicr, ichg);
+			 priv->nonstd ? " (non-standard)" : "", aicr, ichg,
+			 priv->cool_state ? " (heat limit)" : "");
+}
+
+/* CHG_EN off while the battery temperature blocks or at the last heat state */
+static int mt6370_chg_update_en(struct mt6370_priv *priv)
+{
+	bool off = priv->temp_block ||
+		   priv->cool_state >= MT6370_COOL_MAX_STATE;
+
+	return mt6370_chg_field_set(priv, F_CHG_EN, !off);
 }
 
 /*
@@ -461,15 +496,18 @@ static void mt6370_chg_temp_check(struct mt6370_priv *priv)
 	}
 
 	if (block != priv->temp_block || health != priv->health) {
-		ret = mt6370_chg_field_set(priv, F_CHG_EN, !block);
+		bool was = priv->temp_block;
+
+		priv->temp_block = block;
+		ret = mt6370_chg_update_en(priv);
 		if (ret) {
+			priv->temp_block = was;
 			dev_err(priv->dev, "Failed to set CHG_EN: %d\n", ret);
 			return;
 		}
-		if (block != priv->temp_block)
+		if (block != was)
 			dev_warn(priv->dev, "battery %d mC: charging %s\n",
 				 priv->batt_temp, block ? "stopped" : "resumed");
-		priv->temp_block = block;
 		priv->health = health;
 		power_supply_changed(priv->psy);
 	}
@@ -892,6 +930,11 @@ static unsigned int mt6370_pe40_cc(struct mt6370_priv *priv,
 		return MT6370_PE40_POLL_MS;
 	}
 
+	if (priv->cool_state) {
+		mt6370_pe40_end(priv, psy, MT6370_PE40_IDLE, "heat limit");
+		return MT6370_PE40_POLL_MS;
+	}
+
 	ret = mt6370_chg_read_adc_chan(priv, MT6370_ADC_CHAN_IBUS, &ibus);
 	if (!ret)
 		ret = mt6370_chg_read_adc_chan(priv, MT6370_ADC_CHAN_VBUSDIV5,
@@ -1012,7 +1055,7 @@ static void mt6370_pe40_dwork_func(struct work_struct *work)
 
 	switch (priv->pe40_state) {
 	case MT6370_PE40_IDLE:
-		if (type == POWER_SUPPLY_USB_TYPE_PD_PPS &&
+		if (type == POWER_SUPPLY_USB_TYPE_PD_PPS && !priv->cool_state &&
 		    mt6370_pe40_temp_ok(priv, true)) {
 			mt6370_pe40_start(priv, psy);
 			if (priv->pe40_state == MT6370_PE40_RUN)
@@ -1569,6 +1612,64 @@ static int mt6370_chg_init_otg_regulator(struct mt6370_priv *priv)
 	return PTR_ERR_OR_ZERO(priv->rdev);
 }
 
+/* Charge-current cooling device for the board zone (vendor abcct) */
+static int mt6370_cool_get_max_state(struct thermal_cooling_device *cdev,
+				     unsigned long *state)
+{
+	*state = MT6370_COOL_MAX_STATE;
+	return 0;
+}
+
+static int mt6370_cool_get_cur_state(struct thermal_cooling_device *cdev,
+				     unsigned long *state)
+{
+	struct mt6370_priv *priv = cdev->devdata;
+
+	*state = READ_ONCE(priv->cool_state);
+	return 0;
+}
+
+static int mt6370_cool_set_cur_state(struct thermal_cooling_device *cdev,
+				     unsigned long state)
+{
+	struct mt6370_priv *priv = cdev->devdata;
+	unsigned long old;
+	bool end_pps;
+	int ret = 0;
+
+	if (state > MT6370_COOL_MAX_STATE)
+		return -EINVAL;
+
+	mutex_lock(&priv->policy_lock);
+	old = priv->cool_state;
+	if (state != old) {
+		WRITE_ONCE(priv->cool_state, state);
+		mt6370_chg_apply_port_limits(priv);
+		ret = mt6370_chg_update_en(priv);
+		if (ret)
+			dev_err(priv->dev, "Failed to set CHG_EN: %d\n", ret);
+		if (!old || !state || state == MT6370_COOL_MAX_STATE ||
+		    old == MT6370_COOL_MAX_STATE)
+			dev_info(priv->dev, "heat limit: state %lu -> %lu\n",
+				 old, state);
+		power_supply_changed(priv->psy);
+	}
+	end_pps = state && priv->pe40_state == MT6370_PE40_RUN;
+	mutex_unlock(&priv->policy_lock);
+
+	/* Leave PPS now rather than at the next 10 s tick */
+	if (end_pps)
+		mod_delayed_work(priv->wq, &priv->pe40_dwork, 0);
+
+	return ret;
+}
+
+static const struct thermal_cooling_device_ops mt6370_cool_ops = {
+	.get_max_state = mt6370_cool_get_max_state,
+	.get_cur_state = mt6370_cool_get_cur_state,
+	.set_cur_state = mt6370_cool_set_cur_state,
+};
+
 static int mt6370_chg_init_psy(struct mt6370_priv *priv)
 {
 	struct power_supply_config cfg = {
@@ -1789,6 +1890,18 @@ static int mt6370_chg_probe(struct platform_device *pdev)
 	mutex_unlock(&priv->policy_lock);
 	queue_delayed_work(priv->wq, &priv->temp_dwork,
 			   msecs_to_jiffies(MT6370_COSMO_TEMP_POLL_MS));
+
+	/* Heat-based charge limit; charging still works without it */
+	if (dev_of_node(dev)) {
+		struct thermal_cooling_device *cdev;
+
+		cdev = devm_thermal_of_cooling_device_register(dev,
+				dev_of_node(dev), "mt6370-charger", priv,
+				&mt6370_cool_ops);
+		if (IS_ERR(cdev))
+			dev_err(dev, "no heat limit: cooling device failed: %ld\n",
+				PTR_ERR(cdev));
+	}
 
 	/*
 	 * Cosmo: an attach_i left pending by LK can fire as soon as the IRQ

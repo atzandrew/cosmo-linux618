@@ -1477,6 +1477,8 @@
 		 */
 		mt6370_chg: charger {
 			compatible = "mediatek,mt6370-charger";
+			/* Charge-current cooling device, see board-thermal */
+			#cooling-cells = <2>;
 			interrupts = <68>, <48>, <6>;
 			interrupt-names = "uvp_d_evt", "attach_i", "mivr";
 			io-channels = <&mt6370_adc MT6370_CHAN_VBUSDIV5>,
@@ -1939,6 +1941,59 @@
 			60000 1279594
 		>;
 	};
+
+	/*
+	 * Board NTC = vendor mtktsAP (thermal_zones/mtk_ts_bts.c, mt6771
+	 * tmp_bts.h): SoC AUXADC channel 0 (AUX_IN0_NTC), 100 k NTC
+	 * NCP15WF104F03RC (BTS_Temperature_Table7), 390 k pull-up to 1.8 V.
+	 * Table in mV (mt6577-auxadc: raw x 1500 / 4096), V = 1800 x R /
+	 * (390000 + R); -30 C and colder are above the 1.5 V ADC range. The
+	 * vendor reading applies the efuse gain calibration; mainline does
+	 * not.
+	 */
+	board_ntc: thermal-sensor-board {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&auxadc 0>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = <
+			(-25000) 1444
+			(-20000) 1344
+			(-15000) 1232
+			(-10000) 1111
+			(-5000) 985
+			0 860
+			5000 740
+			10000 629
+			15000 530
+			20000 442
+			25000 367
+			30000 304
+			35000 251
+			40000 207
+			45000 171
+			50000 141
+			55000 117
+			60000 97
+			65000 81
+			70000 67
+			75000 56
+			80000 47
+			85000 40
+			90000 34
+			95000 29
+			100000 25
+			105000 21
+			110000 18
+			115000 15
+			120000 13
+			125000 12
+		>;
+	};
+};
+
+&auxadc {
+	status = "okay";
 };
 
 /*
@@ -1957,6 +2012,38 @@
 				temperature = <60000>;
 				hysteresis = <2000>;
 				type = "critical";
+			};
+		};
+	};
+
+	/*
+	 * Board zone (vendor tzbts on mtktsAP): heat-based charge current
+	 * limit, after the vendor abcct cooler (mtk_cooler_bcct_v1.c; stock
+	 * thermal.conf: on from 45 C, target 46 C with the screen on, 48 C
+	 * off). Passive trip at 46 C with 1 C hysteresis (throttle from
+	 * 46 C, release below 45 C); step_wise moves the charger cooling
+	 * state one step per poll: 2.0 A cap, then 100 mA steps to 900 mA,
+	 * then charging off; any limit ends PPS (vendor mtk_pe40_is_ready).
+	 * The screen-off 48 C target is not used: 46 C always.
+	 */
+	board-thermal {
+		polling-delay = <5000>;
+		polling-delay-passive = <2000>;
+		thermal-sensors = <&board_ntc>;
+
+		trips {
+			board_charge: board-charge {
+				temperature = <46000>;
+				hysteresis = <1000>;
+				type = "passive";
+			};
+		};
+
+		cooling-maps {
+			map0 {
+				trip = <&board_charge>;
+				cooling-device = <&mt6370_chg THERMAL_NO_LIMIT
+						  THERMAL_NO_LIMIT>;
 			};
 		};
 	};
