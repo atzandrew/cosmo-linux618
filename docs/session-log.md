@@ -4788,3 +4788,48 @@ own processes works with `--all-user -e cpu-clock:u -g --user-callchains`).
   KEY_PROG3 on the gpio-keys device. PASS. Not tested on an NT36672 unit.
 - Used by cosmo-codi (gemini-debian) as the right mouse button while the
   cover display is a touchpad.
+
+## 2026-11-30: SSD2092 unit: first boot with the stock dtbo, locked LK; panel on
+
+Unit: SSD2092 panel (LK "aeon_ssd2092_fhd_dsi_solomon"), LK locked (green),
+stock `dtbo` left alone, Planet multiboot (Android in `boot`, this kernel
+in the `DEBIAN_KDE` slot, root on the `linux` partition). How to build and
+install for such a unit: `docs/ssd2092.md`.
+
+- Boot path: board DTB mt6771-cosmo-communicator-ssd2092-stockdtbo (inert
+  /mtk-lk-sink homes for the 61 labels of the unit's stock dtbo,
+  bin/lk-stock-dtbo.py gen/check) in the DEBIAN_KDE slot. The locked LK
+  boots the unsigned image from that slot. No unlock, no dtbo write.
+- cosmo.scratch=EMPTY_NORMAL_BOOT_4 (initramfs/init, cosmo-boot-ok): boot
+  log and tripwire flag off `cache`, which Android mounts as ext4.
+  EMPTY_NORMAL_BOOT_4 was NOT empty on this unit (2023 4.4 kernel image);
+  backed up, then overwritten.
+- Stage 1 (cosmo.noroot): 6.18.58-cosmo up, 8 CPUs, eMMC, USB telnet,
+  watchdog, LK framebuffer console. PASS.
+- Stage 2 (root on `linux`, cosmo.root=linux): screen went dark after a few
+  lines, board hung, watchdog reset, next boot stayed in rescue (tripwire
+  worked). Log: "Wait DSI IRQ(0x00000002) Timeout", "sending dcs data 28
+  failed: -62".
+- Cause: mtk_dsi_probe() registers the DSI host before it requests the IRQ.
+  With the panel driver already loaded, attach, bind and the first fbdev
+  modeset run inside mipi_dsi_host_register(); the panel's first DCS write
+  waits for CMD_DONE with no handler. Evidence: DSI_INTSTA stayed 0x2
+  through the 2 s wait and the IRQ line appeared in /proc/interrupts only
+  afterwards; loading the panel module last gave "panel on", 186 DSI
+  interrupts, stable for 100 s. Ruled out: LK leaving DSI_MODE_CTRL=1
+  (stopping video mode by hand first changed nothing).
+- Fix: kernel/delta/drivers/gpu/drm/mediatek/mtk_dsi.c, IRQ requested
+  before host registration. Installed on the unit as the one module file
+  (mediatek-drm.ko, md5 405e295a...). Root boot: Debian first-setup screen
+  on the panel (user), no hang in 70 s, sshd up. PASS.
+- Touch (cosmo-ssd2092-ts) and keyboard on the first-setup screen: both
+  work (user). PASS.
+- Korean keycaps: the image has only cosmo(gb) and cosmo(us). A cosmo(kr)
+  variant was added on the unit by hand (Shift+, . = < >, Fn+G H J K L =
+  | \ _ ? ;, Fn+M = /, Fn+7 8 9 0 = { } [ ], Fn+1 2 = ~ `); it belongs in
+  gemini-debian, not here.
+- Open: one rescue run lost USB about 10 s after "panel on"; not
+  reproduced in the next identical run. Why the NT36672 unit does not hit
+  the probe-order race is not checked (module load order is the likely
+  difference). The mtk_dsi.c change is NOT tested on an NT36672 unit.
+  Sleep, rotation and the cover display are not tested on this unit.
