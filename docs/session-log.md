@@ -4769,3 +4769,22 @@ own processes works with `--all-user -e cpu-clock:u -g --user-callchains`).
   right-port host use in between (hj4, first boot of the day).
 - Seen on the way: one lid-close sleep was s2idle with mem_sleep [deep];
   cause not found.
+
+## 2026-11-30: lower cover button (GPIO11) as a gpio-key
+
+- The lower button next to the fingerprint side key gives no input event
+  on 6.18 (all event devices watched while pressing it). Measured with
+  /sys/kernel/debug/pinctrl/*/pins on an SSD2092 unit: GPIO11 DI 1 -> 0
+  while held. Stock DWS: eint11 "FINGER_KEY", level, active low, 256 ms
+  debounce, GPIO11 input pull-up. It is not on the SoC keypad
+  (kp@10010000): those pins are GPIO or other functions in the stock pin
+  setup.
+- DT: gpio-keys key-cover-lower, GPIO11 active low, KEY_PROG3, pins
+  cover_key_pins (input, pull-up). No config change.
+- Pre-flash check (approved by the owner): DT-only change, the kernel
+  Image taken unchanged out of the boot image already on the unit,
+  power-key and watchdog settings untouched, old and new DTB differ only in
+  the new node, its pins and phandle renumbering. Booted; the key reports
+  KEY_PROG3 on the gpio-keys device. PASS. Not tested on an NT36672 unit.
+- Used by cosmo-codi (gemini-debian) as the right mouse button while the
+  cover display is a touchpad.
