@@ -68,12 +68,16 @@ do not work yet; use Wi-Fi. GPS and the rear camera do not work either.
   driver and firmware never supported it, not even on stock Android.
 
 **Screen variants: read before flashing.** Cosmos were made with two
-different screens. Only the **NT36672** screen is supported; units with
-the **SSD2092** screen (and its Solomon touch controller) are not. The
-install guide shows how to check which one a unit has. The kernel refuses
-to drive any other screen and powers the device off, but **that refusal
-has never been tested on an SSD2092 unit**, as none was available: do not
-rely on it.
+different screens, **NT36672** and **SSD2092**. The install guide shows
+how to check which one a unit has.
+- **NT36672:** supported by the release images.
+- **SSD2092:** works, thanks to [yangzepa](https://github.com/yangzepa),
+  who brought it up and tested it on their own SSD2092 unit (panel,
+  touch, keyboard, Plasma). The release images are still built for the
+  NT36672 only: an SSD2092 unit needs a kernel built with the SSD2092
+  device tree, see [docs/ssd2092.md](docs/ssd2092.md). Do not flash a
+  release image on an SSD2092 unit: the release kernel is meant to refuse
+  that screen and power off, but this has never been tested.
 
 **I have only tested on my device.** The CPU voltage tables have not been
 checked on other units. Do not flash this on a device you cannot recover with mtk.
