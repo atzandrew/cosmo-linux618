@@ -4957,3 +4957,106 @@ item 2 partly.
    Incident: the load ran 7+ min and cpu-thermal reached 109.5 C (critical
    115 C) before it was stopped; board 62.8 C. Later load tests: stop at a
    fixed CPU temperature, well below the critical trip.
+
+## 2026-12-04: MT6370 charger WDT measurement, debug image wd0
+
+Stock: WDT_EN (CHGCTRL13 0x1d bit 7) off at init, on in mt6370_plug_in()
+and while OTG boost is on (mt6370_enable_otg), off in plug_out(); kicked
+by any I2C access (mt6370_kick_wdt reads the charge status; the
+chg_wdtmri IRQ handler does the same). Neither the stock source, the
+MT6370 product brief nor mainline rt9467 gives the timeout or what the
+chip resets on expiry, so wd0 measures it.
+
+wd0 = 66de842 (ht1) plus a debug-only parameter, not committed:
+/sys/module/mt6370_charger/parameters/wdt_test (write-only) sets (1) or
+clears (0) CHGCTRL13 bit 7 and logs the register. Nothing else changes.
+
+Pre-flash check (charger change, debug only; explicit yes needed):
+- Risk flags: on expiry the charger block may reset to its defaults
+  (current limits, CV, termination, timer); possibly other MT6370 blocks
+  (backlight: the screen may dim or go dark). Battery 55 C stop and 60 C
+  critical unchanged. No PMIC keys, watchdog, reset, display change.
+- Escapes: power-key reset (observed 2026-10-25, untouched); watchdog
+  reset (observed 2026-10-25, untouched); tripwire to rescue (observed
+  try20, unchanged).
+
+Method, fixed before flashing: Anker USB-A port (plain 5 V, no PPS loop
+I2C), upower stopped, no backlight changes. Record CHGCTRL 0x111-0x11f,
+write wdt_test=1, then read only the MT6358 gauge battery current
+(separate PMIC, no MT6370 I2C) every 1 s for up to 10 min. Result =
+time to a step in battery current (expiry) and the registers read
+afterwards vs before; wdt_test=0 at the end. No step in 10 min = no
+expiry seen (something still kicks, or a long timeout): recorded as such.
+
+Build: KLOCAL=-wd0, release 6.18.58-cosmo-wd0. Image.gz-dtb fdb0de6c...,
+wd0-boot.img 7c82963bbc84f7fc514a67aa04005c5e59f2b09a8c05bc33e4637219831f5f5c.
+Modules installed to /usr/lib/modules/6.18.58-cosmo-wd0 (depmod).
+
+Result (wd0, Anker USB-A = DCP, input 3.2 A / charge 2.0 A, 67 %): no
+expiry seen. wdt_test=1 at 168 s (CHGCTRL13 0x52 -> 0xd2), upower
+stopped; battery current read once a second for 600 s drifted
++1.30 -> +1.22 A (taper) with no step. CHGCTRL 0x110-0x12f before and
+after identical except 0x11d (0xd2, WDT_EN still set). wdt_test=0 at
+771 s (0x52), upower started again. Either other MT6370 I2C traffic
+kicked it (not traced: no i2c tracepoints in this kernel) or the timeout
+is longer than 10 min. Timeout and expiry effect remain unknown.
+
+## 2026-12-04: charger WDT as stock, image wd1
+
+User decision after wd0: port the stock behaviour. Change (mt6370-charger,
+no new config): WDT_EN off at probe; on when BC1.2 reports a charger
+(vendor plug_in), off on detach (plug_out); on while the OTG boost is on,
+off after (vendor enable_otg); kicked by a CHG_STAT read in the 10 s
+temperature poll (vendor kick_wdt). Not vendor: off at PM_SUSPEND_PREPARE,
+back at PM_POST_SUSPEND (nothing kicks it in sleep); the PM notifier is now
+registered on every board, PPS parts only with cosmo,pd-port.
+
+Pre-flash check (charger change; explicit yes needed):
+- Risk flags: WDT_EN on while charging; its timeout and expiry effect are
+  unknown (wd0: no expiry in 10 min without our kick). No PMIC keys,
+  watchdog, reset or display change.
+- Escapes: power-key reset (observed 2026-10-25, untouched); watchdog
+  reset (observed 2026-10-25, untouched); tripwire to rescue (observed
+  try20, unchanged).
+
+Pass / fail, fixed before flashing:
+1. Boot without charger: CHGCTRL13 0x52. Charger on the Anker USB-A:
+   "charger WDT on", 0xd2; charging as before (DCP, input 3.2 A / charge
+   2.0 A).
+2. 10 min charging: no current step, registers unchanged, no kick errors.
+3. Unplug: "charger WDT off", 0x52.
+4. OTG: a USB device on the left port: "charger WDT on" while the boost
+   is on; off after removal.
+5. Sleep with the charger in: deep sleep and wake as before; WDT off
+   before sleep and on again after.
+6. PD on the 736: PPS starts as on ht1.
+
+Build: KLOCAL=-wd1, release 6.18.58-cosmo-wd1. Image.gz-dtb 2c949585...,
+wd1-boot.img 70cc9f72243deb268d2885061b4ce04b8ea5f2e1268699bf319645838f129345.
+Modules installed to /usr/lib/modules/6.18.58-cosmo-wd1 (depmod).
+
+Result (wd1): items 1, 2, 3, 5 PASS; 4 not tested; 6 not met (open).
+1. Charger on the Anker USB-A at boot: "charger WDT on" at 6.07 s,
+   CHGCTRL13 0xd2. BC1.2 at boot read non-standard on this boot (input
+   2.05 A, charge 2.0 A); the same port read DCP at runtime earlier
+   (boot-time BC1.2, not the WDT; not chased).
+2. 10 min charging with the WDT on: battery +1.10 -> +0.89 A (taper), no
+   step, CHGCTRL 0x110-0x11f identical before and after, no kick errors.
+3. Unplug: "charger WDT off", 0x52.
+5. Deep sleep at 32 s with the charger in: "charger WDT off" after the
+   filesystem sync, before freezing; "charger WDT on" after wake.
+4. OTG not testable: a USB keyboard (A-to-C adapter, works on Dragon) on
+   the left port is not detected at all (TCPM toggles, CC never changes,
+   stays sink/device, boost off), the same on pr34 (A/B flash), so not
+   caused by ht1/wd1.
+6. On the Anker 736: BC1.2 DCP, WDT on, but TCPM receives no source
+   capabilities (SNK_WAIT_CAPABILITIES -> HARD_RESET -> again no caps ->
+   SNK_READY as plain Type-C, usb_type C), twice incl. a replug, so no
+   PPS. PPS worked on ht1 earlier the same day.
+Open lead, not checked: both Type-C failures (detect, PD receive) appeared
+after the wd0 run (WDT_EN on 10 min, not kicked by this driver); the
+MT6370 stays battery-powered across reboots and flashes, and only the
+charger registers were compared. Next: read the TCPC (0x4e) registers
+with i2cdump (i2c-tools is installed, /usr/sbin) against the stock dump
+in docs/power-stock.md; a battery disconnect would reset the chip. Parked
+by the user 2026-12-04 (left-port USB tests are slow to run).

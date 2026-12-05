@@ -30,6 +30,9 @@
  *    charger is a cooling device for the board-NTC zone. A limit caps
  *    ICHG at 2.0 A, then lower in 100 mA steps to 900 mA, then turns
  *    charging off, and ends PPS while it lasts (see MT6370_COOL_*).
+ *  - Charger WDT as the vendor: on with a charger or the OTG boost, off
+ *    otherwise and during system sleep, kicked by the 10 s poll (see
+ *    mt6370_chg_wdt_update()).
  *  - USB PD PPS on the left port (vendor PE4.0, mtk_pe40_intf.c, single
  *    charger), when "cosmo,pd-port" points at the TCPC: see
  *    mt6370_pe40_dwork_func(). On a fixed PD contract the input current
@@ -71,6 +74,7 @@
 #define MT6370_REG_CHG_CTRL9		0x119
 #define MT6370_REG_CHG_CTRL10		0x11A
 #define MT6370_REG_CHG_CTRL12		0x11C
+#define MT6370_REG_CHG_CTRL13		0x11D
 #define MT6370_REG_DEVICE_TYPE		0x122
 #define MT6370_REG_USB_STATUS1		0x127
 #define MT6370_REG_CHG_STAT		0x14A
@@ -81,6 +85,7 @@
 #define MT6370_VOBST_MASK		GENMASK(7, 2)
 #define MT6370_OTG_PIN_EN_MASK		BIT(1)
 #define MT6370_OPA_MODE_MASK		BIT(0)
+#define MT6370_WDT_EN_MASK		BIT(7)
 #define MT6370_OTG_OC_MASK		GENMASK(2, 0)
 
 #define MT6370_MIVR_IBUS_TH_100_mA	100	/* IIO current is in mA */
@@ -171,6 +176,13 @@ struct mt6370_priv {
 	u32 pd_aicr_cap;	/* fixed PD contract current, 0 = none */
 	/* Cosmo: heat-based charge limit (vendor abcct), under policy_lock */
 	unsigned long cool_state;
+	/* Cosmo: charger WDT (vendor plug_in / enable_otg), under wdt_lock */
+	struct mutex wdt_lock;
+	bool pd_port;
+	bool wdt_plugged;
+	bool wdt_otg;
+	bool wdt_suspended;
+	bool wdt_on;
 };
 
 /* Vendor values, docs/power-stock.md */
@@ -462,6 +474,44 @@ static int mt6370_chg_update_en(struct mt6370_priv *priv)
 }
 
 /*
+ * Charger WDT (CHGCTRL13 bit 7), as the vendor mt6370_pmu_charger.c: off
+ * at init, on while a charger is plugged in (mt6370_plug_in) or the OTG
+ * boost is on (mt6370_enable_otg), off on unplug; any I2C access kicks
+ * it, the 10 s temperature poll reads CHG_STAT for that
+ * (mt6370_kick_wdt). Not vendor: off during system sleep, when nothing
+ * kicks it. Timeout and expiry effect are not documented; with WDT_EN on
+ * for 10 min and no kick from this driver it did not fire (wd0).
+ */
+static void mt6370_chg_wdt_update(struct mt6370_priv *priv)
+{
+	bool on;
+	int ret;
+
+	mutex_lock(&priv->wdt_lock);
+	on = (priv->wdt_plugged || priv->wdt_otg) && !priv->wdt_suspended;
+	ret = regmap_update_bits(priv->regmap, MT6370_REG_CHG_CTRL13,
+				 MT6370_WDT_EN_MASK,
+				 on ? MT6370_WDT_EN_MASK : 0);
+	if (ret)
+		dev_err(priv->dev, "Failed to set charger WDT %s: %d\n",
+			on ? "on" : "off", ret);
+	else if (on != priv->wdt_on)
+		dev_info(priv->dev, "charger WDT %s\n", on ? "on" : "off");
+	if (!ret)
+		priv->wdt_on = on;
+	mutex_unlock(&priv->wdt_lock);
+}
+
+static void mt6370_chg_wdt_kick(struct mt6370_priv *priv)
+{
+	unsigned int val;
+
+	if (READ_ONCE(priv->wdt_on) &&
+	    regmap_read(priv->regmap, MT6370_REG_CHG_STAT, &val))
+		dev_err_ratelimited(priv->dev, "charger WDT kick failed\n");
+}
+
+/*
  * Battery temperature check (vendor mtk_charger.c charger_check_status
  * without SW JEITA): stop at >= 55 C or below -10 C, resume below 50 C or
  * at >= 0 C. If the temperature cannot be read, charging stays off.
@@ -521,6 +571,7 @@ static void mt6370_chg_temp_dwork_func(struct work_struct *work)
 	mutex_lock(&priv->policy_lock);
 	mt6370_chg_temp_check(priv);
 	mutex_unlock(&priv->policy_lock);
+	mt6370_chg_wdt_kick(priv);
 
 	queue_delayed_work(priv->wq, &priv->temp_dwork,
 			   msecs_to_jiffies(MT6370_COSMO_TEMP_POLL_MS));
@@ -635,6 +686,11 @@ bc12_work_func_out:
 		mutex_lock(&priv->policy_lock);
 		mt6370_chg_apply_port_limits(priv);
 		mutex_unlock(&priv->policy_lock);
+		/* Vendor plug_in / plug_out: WDT on with a charger, off without */
+		mutex_lock(&priv->wdt_lock);
+		priv->wdt_plugged = attach != MT6370_ATTACH_STAT_DETACH;
+		mutex_unlock(&priv->wdt_lock);
+		mt6370_chg_wdt_update(priv);
 	}
 	mutex_unlock(&priv->attach_lock);
 
@@ -1099,6 +1155,12 @@ static int mt6370_pe40_pm_notify(struct notifier_block *nb,
 
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
+		mutex_lock(&priv->wdt_lock);
+		priv->wdt_suspended = true;
+		mutex_unlock(&priv->wdt_lock);
+		mt6370_chg_wdt_update(priv);
+		if (!priv->pd_port)
+			break;
 		WRITE_ONCE(priv->pe40_suspended, true);
 		cancel_delayed_work_sync(&priv->pe40_dwork);
 		mutex_lock(&priv->policy_lock);
@@ -1114,6 +1176,12 @@ static int mt6370_pe40_pm_notify(struct notifier_block *nb,
 		mutex_unlock(&priv->policy_lock);
 		break;
 	case PM_POST_SUSPEND:
+		mutex_lock(&priv->wdt_lock);
+		priv->wdt_suspended = false;
+		mutex_unlock(&priv->wdt_lock);
+		mt6370_chg_wdt_update(priv);
+		if (!priv->pd_port)
+			break;
 		WRITE_ONCE(priv->pe40_suspended, false);
 		queue_delayed_work(priv->wq, &priv->pe40_dwork,
 				   msecs_to_jiffies(MT6370_PE40_FAST_POLL_MS));
@@ -1439,7 +1507,16 @@ static int mt6370_chg_otg_switch(struct regulator_dev *rdev, bool en)
 
 lock:
 	ret2 = regmap_write(map, MT6370_REG_HIDDEN_PASCODE1, 0x00);
-	return ret ?: ret2;
+	ret = ret ?: ret2;
+
+	/* Vendor mt6370_enable_otg: WDT on with the boost, off after it */
+	if (!ret || !en) {
+		mutex_lock(&priv->wdt_lock);
+		priv->wdt_otg = en && !ret;
+		mutex_unlock(&priv->wdt_lock);
+		mt6370_chg_wdt_update(priv);
+	}
+	return ret;
 }
 
 static int mt6370_chg_otg_enable(struct regulator_dev *rdev)
@@ -1798,6 +1875,13 @@ static int mt6370_chg_probe(struct platform_device *pdev)
 	if (!priv->regmap)
 		return dev_err_probe(dev, -ENODEV, "Failed to get regmap\n");
 
+	ret = devm_mutex_init(dev, &priv->wdt_lock);
+	if (ret)
+		return ret;
+
+	/* Vendor init: charger WDT off ("prevent 1mA power consumption") */
+	mt6370_chg_wdt_update(priv);
+
 	ret = mt6370_chg_init_rmap_fields(priv);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to init regmap fields\n");
@@ -1915,15 +1999,18 @@ static int mt6370_chg_probe(struct platform_device *pdev)
 
 	mt6370_chg_pwr_rdy_check(priv);
 
+	/* Cosmo: charger WDT off during sleep; PPS ends before sleep */
+	priv->pd_port = device_property_present(dev, "cosmo,pd-port");
+	priv->pm_nb.notifier_call = mt6370_pe40_pm_notify;
+	ret = register_pm_notifier(&priv->pm_nb);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to register PM notifier\n");
+	ret = devm_add_action_or_reset(dev, mt6370_pe40_unregister_pm, priv);
+	if (ret)
+		return ret;
+
 	/* Cosmo: PD PPS charging when the TCPC is linked in DT */
-	if (device_property_present(dev, "cosmo,pd-port")) {
-		priv->pm_nb.notifier_call = mt6370_pe40_pm_notify;
-		ret = register_pm_notifier(&priv->pm_nb);
-		if (ret)
-			return dev_err_probe(dev, ret, "Failed to register PM notifier\n");
-		ret = devm_add_action_or_reset(dev, mt6370_pe40_unregister_pm, priv);
-		if (ret)
-			return ret;
+	if (priv->pd_port) {
 		queue_delayed_work(priv->wq, &priv->pe40_dwork,
 				   msecs_to_jiffies(MT6370_PE40_POLL_MS));
 		dev_info(dev, "PD PPS charging enabled\n");
