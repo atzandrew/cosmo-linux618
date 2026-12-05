@@ -1,7 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Cosmo panel rotation
-Comment=Moves the task bar to the top while the screen is upright
-Exec=/usr/local/bin/cosmo-panel-rotate
-NoDisplay=true
-X-KDE-autostart-phase=2

@@ -1,6 +1,0 @@
-# BMI160 accelerometer mount matrix for iio-sensor-proxy. Plasma takes the
-# panel's landscape (lid open, keyboard down) as the normal orientation, so
-# that pose must read as "normal": sensor y points down the screen, z out of
-# the back. Measured: upright with the keyboard on the left, x = -1 g; lid
-# open on a table, y = +0.55 g, z = -0.8 g.
-SUBSYSTEM=="iio", ATTR{name}=="bmi160", ENV{ACCEL_MOUNT_MATRIX}="1, 0, 0; 0, -1, 0; 0, 0, -1"

@@ -1,7 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Cover Touchpad
-Comment=Tray switch for the cover display touchpad
-Exec=/usr/local/bin/cosmo-touchpad-tray
-Icon=input-touchpad-on
-NoDisplay=true

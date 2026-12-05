@@ -1,5 +1,0 @@
-# iio-sensor-proxy prefers its buffered accelerometer driver whenever scan
-# elements exist, but the BMI160 here has no trigger, so enabling the buffer
-# fails and no orientation is ever reported. Use the polling driver only.
-# Runs after 80-iio-sensor-proxy.rules, which sets both types.
-SUBSYSTEM=="iio", ATTR{name}=="bmi160", ENV{IIO_SENSOR_PROXY_TYPE}="iio-poll-accel"

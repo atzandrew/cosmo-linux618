@@ -24,8 +24,8 @@ Other networks are untested. KT delivers calls by CSFB (the modem drops to
 | `rootfs/usr/local/sbin/cosmo-voice` | Call audio: speech on and off over `/dev/ccci_aud`, codec and AFE routes, earpiece end and mic from the accelerometer, sleep inhibitor during a call, loudspeaker and mute requests. |
 | `rootfs/usr/local/bin/cosmo-phone` | Phone app: small keyboard-first window (recent calls, contacts, type a name or number and press Enter) and a call card. |
 | `rootfs/usr/local/bin/cosmo-callaudio` | Stand-in for callaudiod on the session bus (`org.mobian_project.CallAudio`), forwarding loudspeaker and mute to cosmo-voice. |
-| `rootfs/usr/local/sbin/cosmo-codi` | Cover display link, including incoming calls on the cover (silver key answers). |
-| `rootfs/usr/lib/systemd/system-sleep/` | `cosmo-lte-sleep` (modem across sleep), `cosmo-accel-resume` (the accelerometer needs a rebind after deep sleep). |
+| gemini-debian `overlay-cosmo/usr/local/sbin/cosmo-codi` | Cover display link, including calls on the cover. Not kept here; see `rootfs/README.md`. |
+| `rootfs/usr/lib/systemd/system-sleep/cosmo-lte-sleep` | Modem across sleep. |
 | `rootfs/usr/local/sbin/cosmo-esim`, `rootfs/usr/local/lib/cosmo-lte/aw6302.py` | eSIM chip access through the AW6302 SIM switch (needs `lpac`, not included). |
 | `rootfs/usr/local/sbin/cosmo-imei` | Show IMEI1 and IMEI2 (`MASK=1` hides the digits). |
 | `kernel/delta/sound/soc/mediatek/` | Modem speech path in the sound card: `Modem Out`/`Modem In`, `Earpiece` and `Secondary Mic` endpoints in `mt6771-cosmo.c`; PCM2 rate field fix in `mt8183-dai-pcm.c`; no DMA pointer for hostless front ends in `mtk-afe-platform-driver.c`. |
