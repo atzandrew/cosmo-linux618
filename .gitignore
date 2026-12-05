@@ -3,3 +3,10 @@ out/
 *.o
 # Local photo and screenshot originals (README copies are in readmeimages/)
 images/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Local agent state
+.omc/
