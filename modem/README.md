@@ -1,5 +1,9 @@
 # Modem: LTE data, SMS, MMS and voice calls (experimental)
 
+This is an experimental add-on kept in this fork. It is not part of the release
+images and the top-level README does not list it as supported. It was tested
+on one unit with one Korean carrier SIM (KT).
+
 The Cosmo's modem (MD1, inside the MT6771) runs with an out-of-tree driver and
 a set of user-space services. In daily use on one unit since 2026-12-01 with a
 KT (Korea) SIM: LTE data, SMS and MMS both ways, incoming and outgoing calls

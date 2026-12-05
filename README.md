@@ -26,15 +26,12 @@ read [docs/install.md](docs/install.md) before flashing, and see
 [docs/beta-testing.md](docs/beta-testing.md) for what to test and how to
 report problems.
 
-**Mobile: experimental, not in the images.** On one unit with a KT
-(Korea) SIM, an out-of-tree modem driver and user-space services give LTE
-data, SMS, MMS and voice calls (earpiece or loudspeaker, also while the
-system sleeps); see [modem/README.md](modem/README.md). Other networks are
-untested, and networks that need VoLTE have no voice. GPS and the rear
-camera do not work.
+**No mobile functionality.** Calls, SMS, mobile data and the SIM slot
+do not work yet; use Wi-Fi. GPS and the rear camera do not work either.
 
 **Working**
-- Boot, display, GPU (panfrost, Mesa 26.1 from Debian backports, GLES 3.1),
+- Boot, display, GPU (panfrost, Mesa 26.1 from Debian backports with
+  gemini-debian panfrost patches, GLES 3.1),
   Plasma Wayland, SDDM login
 - Touchscreen, keyboard and keyboard backlight, power key, lid
 - Wi-Fi, Bluetooth (pairing, mice, keyboards and audio; reconnects
@@ -49,25 +46,19 @@ camera do not work.
 - USB device mode on the left port; host mode on both ports (automatic on
   the right, selected by hand on the left)
 - microSD
-- Cover display shows time and battery; with the lid open it is a
-  touchpad, with a tray switch to turn it off (or off only while held
-  upright)
-- Automatic screen rotation (Plasma: Display, Automatic rotation, Always)
+- Cover display shows time and battery
 - CPU frequency scaling, CPU idle power-down, thermal limits, RTC
 
 **Known issues**
-- After sleep, the right USB-C port may stop working until a restart.
-- USB power output on the left port stops after the first sleep.
 - Wi-Fi is switched off during sleep and back on at wake.
 - The bootloader shows its orange-state warning at every boot.
 
 **Not supported yet**
-- Modem in the release images (it is an experimental add-on, see above);
-  VoLTE
+- Modem: phone calls, SMS, mobile data, SIM card
 - GPS
 - Rear camera
-- Light and compass sensors (they have drivers, but the desktop does not
-  use them)
+- Screen rotation (the motion, light and compass sensors have drivers, but
+  the desktop does not use them)
 - HDMI out, NFC, fingerprint reader
 - Vibration for notifications (the vibrator works; the desktop has no
   haptics support)
@@ -77,12 +68,16 @@ camera do not work.
   driver and firmware never supported it, not even on stock Android.
 
 **Screen variants: read before flashing.** Cosmos were made with two
-different screens. Only the **NT36672** screen is supported; units with
-the **SSD2092** screen (and its Solomon touch controller) are not. The
-install guide shows how to check which one a unit has. The kernel refuses
-to drive any other screen and powers the device off, but **that refusal
-has never been tested on an SSD2092 unit**, as none was available: do not
-rely on it.
+different screens, **NT36672** and **SSD2092**. The install guide shows
+how to check which one a unit has.
+- **NT36672:** supported by the release images.
+- **SSD2092:** works, thanks to [yangzepa](https://github.com/yangzepa),
+  who brought it up and tested it on their own SSD2092 unit (panel,
+  touch, keyboard, Plasma). The release images are still built for the
+  NT36672 only: an SSD2092 unit needs a kernel built with the SSD2092
+  device tree, see [docs/ssd2092.md](docs/ssd2092.md). Do not flash a
+  release image on an SSD2092 unit: the release kernel is meant to refuse
+  that screen and power off, but this has never been tested.
 
 **I have only tested on my device.** The CPU voltage tables have not been
 checked on other units. Do not flash this on a device you cannot recover with mtk.
