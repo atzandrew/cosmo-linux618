@@ -4702,3 +4702,28 @@ battery cost of keeping the modem up, VoLTE.
   flexible spacers at their ends and a task bar that does not fill. The
   spacers are removed in a script of their own before the task bar goes
   back: a position only lands right once the panel has laid out again.
+
+## 2026-12-05: maintainer review of draft PR 5, cleanup
+
+- Review: the upstream maintainer asked for the committed
+  `__pycache__/*.pyc` to be dropped, and for the top-level README to keep
+  listing only what ships in the images, so the mobile line stays "not
+  supported" for now. He wants the modem (driver, ModemManager plugin,
+  ccci-fsd) to stay in our fork as an experimental add-on, and listed what
+  he would need to bring it in later, starting with the design notes the
+  driver refers to (REVIEW2.md, REVIEW3.md, SPEECH-PROTOCOL.md).
+- Cleanup, local commits only (not pushed, PR untouched):
+  - Removed `rootfs/usr/local/bin/__pycache__/` from git; `.gitignore` now
+    ignores `__pycache__/`, `*.pyc` and `.omc/`.
+  - `README.md` restored to the upstream main text (mobile, cover touchpad
+    and automatic rotation lines go back; the rotation and touchpad work
+    is moving to the gemini-debian repo). `modem/README.md` now says at the
+    top that the modem is an experimental add-on, not part of the release
+    images, tested on one unit with one Korean carrier SIM.
+  - Copied the three notes into `modem/docs/` with a short README. Read in
+    full and grepped for identifiers (long digit runs, phone number
+    prefixes, IMEI and similar, MAC addresses, network names, home paths,
+    host names, IP addresses); nothing needed masking. No vendor source is
+    quoted at length. The section numbers the code cites exist in the
+    notes. The line numbers inside REVIEW3.md refer to the 5722-line draft,
+    not the current `cosmo-md1.c`.
