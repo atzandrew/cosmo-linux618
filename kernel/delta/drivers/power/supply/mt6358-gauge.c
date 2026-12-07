@@ -23,8 +23,13 @@
  *    factory-internal-resistance), through the battery node's OCV table;
  *  - then the counted charge moves it, against "cosmo,charge-full-
  *    microamp-hours" (usable capacity);
- *  - anchors: 100 % when the charger reports charge done; 0 % below
- *    3.40 V and at most 3 % below 3.45 V (open-circuit estimate);
+ *  - anchors: 100 % when the charger reports charge done; 0 % and at
+ *    most 3 % at low voltage (open-circuit estimate), averaged as the
+ *    vendor shutdown check does (mtk_power_misc.c LOW_BAT_VOLT): one
+ *    sample below 3.45 V starts the check, a 5 minute window is pre-filled
+ *    with 3.45 V, 0 % when its average is below 3.40 V, at most 3 % when
+ *    a window of real samples averages below 3.45 V; three samples above
+ *    3.50 V in a row end the check. A single load dip moves nothing;
  *  - 100 % is only shown once the charger reports done (99 % before).
  */
 
@@ -70,6 +75,10 @@
 #define SOC_EMPTY_UV			3400000	/* vendor shutdown voltage */
 #define SOC_LOW_UV			3450000
 #define SOC_LOW_CAP			3	/* % */
+#define SOC_ESCAPE_UV			3500000	/* vendor: vbat > 3500 */
+#define SOC_ESCAPE_COUNT		3	/* vendor lbat2_h_count */
+/* Vendor: 30 samples, 10 s apart; same 5 minutes at our poll */
+#define SOC_AVG_SAMPLES			(300000 / SOC_POLL_MS)
 #define SOC_START_SAMPLES		5
 #define R_INT_DEFAULT_UOHM		171000	/* median of the 25 C profile */
 
@@ -95,6 +104,11 @@ struct mt6358_gauge {
 	s64 anchor_car_uah;		/* counter value at the anchor */
 	s64 anchor_rem_uah;		/* remaining charge at the anchor */
 	bool charger_done;
+	bool low_check;			/* low-voltage average running */
+	int low_ocv[SOC_AVG_SAMPLES];
+	int low_idx;
+	int low_real;			/* real samples in low_ocv[] */
+	int low_escape;
 	bool ready;			/* start value set */
 	int last_capacity;
 };
@@ -268,6 +282,57 @@ static int mt6358_gauge_charger_status(struct mt6358_gauge *g)
 	return val.intval;
 }
 
+/*
+ * Caller holds soc_lock. Low-voltage anchors from an average, not one
+ * sample (vendor mtk_power_misc.c LOW_BAT_VOLT check).
+ */
+static void mt6358_gauge_low_check(struct mt6358_gauge *g, int ocv,
+				   s64 car, s64 *rem)
+{
+	s64 low_uah = (s64)g->full_uah * SOC_LOW_CAP / 100;
+	s64 sum = 0;
+	int i, avg;
+
+	if (!g->low_check) {
+		if (ocv >= SOC_LOW_UV)
+			return;
+		for (i = 0; i < SOC_AVG_SAMPLES; i++)
+			g->low_ocv[i] = SOC_LOW_UV;
+		g->low_idx = 0;
+		g->low_real = 0;
+		g->low_escape = 0;
+		g->low_check = true;
+		dev_info(g->dev, "low voltage check started (OCV %d uV)\n", ocv);
+	}
+
+	g->low_ocv[g->low_idx] = ocv;
+	g->low_idx = (g->low_idx + 1) % SOC_AVG_SAMPLES;
+	if (g->low_real < SOC_AVG_SAMPLES)
+		g->low_real++;
+	for (i = 0; i < SOC_AVG_SAMPLES; i++)
+		sum += g->low_ocv[i];
+	avg = (int)div_s64(sum, SOC_AVG_SAMPLES);
+
+	if (avg < SOC_EMPTY_UV && *rem > 0) {
+		mt6358_gauge_anchor(g, 0, car, "average below 3.40 V");
+		*rem = 0;
+	} else if (g->low_real >= SOC_AVG_SAMPLES && avg < SOC_LOW_UV &&
+		   *rem > low_uah) {
+		mt6358_gauge_anchor(g, low_uah, car, "average below 3.45 V");
+		*rem = g->anchor_rem_uah;
+	}
+
+	if (ocv > SOC_ESCAPE_UV) {
+		if (++g->low_escape >= SOC_ESCAPE_COUNT) {
+			g->low_check = false;
+			dev_info(g->dev, "low voltage check ended (OCV %d uV)\n",
+				 ocv);
+		}
+	} else {
+		g->low_escape = 0;
+	}
+}
+
 static void mt6358_gauge_soc_update(struct mt6358_gauge *g)
 {
 	bool done = mt6358_gauge_charger_status(g) == POWER_SUPPLY_STATUS_FULL;
@@ -288,15 +353,7 @@ static void mt6358_gauge_soc_update(struct mt6358_gauge *g)
 	g->charger_done = done;
 
 	rem = mt6358_gauge_rem_uah(g, car);
-	if (ocv < SOC_EMPTY_UV && rem > 0) {
-		mt6358_gauge_anchor(g, 0, car, "below 3.40 V");
-		rem = 0;
-	} else if (ocv < SOC_LOW_UV &&
-		   rem > (s64)g->full_uah * SOC_LOW_CAP / 100) {
-		mt6358_gauge_anchor(g, (s64)g->full_uah * SOC_LOW_CAP / 100,
-				    car, "below 3.45 V");
-		rem = g->anchor_rem_uah;
-	}
+	mt6358_gauge_low_check(g, ocv, car, &rem);
 
 	cap = mt6358_gauge_capacity(g, rem);
 	changed = cap != g->last_capacity;
