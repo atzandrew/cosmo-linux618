@@ -14,8 +14,9 @@ description: |
   shared with HDMI and the right USB-C port, provided as a regulator by
   planet,cosmo-fusb301a. This device owns the entire general PWM register resource;
   it must replace the generic PWM provider, never coexist with it.
-  Only channel 1 is programmed. The rail is enabled for keyboard on;
-  keyboard off only releases it if HDMI detect GPIO54 is low.
+  Only channel 1 is programmed. The rail is enabled for keyboard on and
+  released for keyboard off; the regulator provider keeps it on while
+  the HDMI adapter is attached.
 
 properties:
   compatible:
@@ -40,10 +41,6 @@ properties:
   power-supply:
     description: Shared 5 V rail (keyboard, HDMI, right USB-C VBUS).
 
-  hdmi-detect-gpios:
-    maxItems: 1
-    description: Active high HDMI detection; never drop enable while high.
-
   pinctrl-names:
     const: default
 
@@ -55,7 +52,6 @@ required:
   - clocks
   - clock-names
   - power-supply
-  - hdmi-detect-gpios
   - pinctrl-names
   - pinctrl-0
 

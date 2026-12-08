@@ -1572,7 +1572,7 @@
  * Nothing that drives the GPU, media engines or CPU voltages probes until
  * it is brought up on purpose (AGENTS.md rule 3). The display pipeline
  * is enabled further down (display D2); the second path (OVL_2L1,
- * RDMA1, DPI) stays off.
+ * RDMA1, DPI) feeds the SiI9022 HDMI bridge (HDMI H1).
  * The Debian rootfs carries every defconfig module, so an enabled
  * mt8183.dtsi node gets its driver loaded (try21: mediatek-drm, the
  * disp-pwm backlight, mipi-tx, panfrost and the mdp3/vcodec/jpeg probes
@@ -1770,12 +1770,127 @@
 	};
 };
 
+/*
+ * HDMI H1 (docs/hdmi-stock.md): mainline ext path OVL_2L1 -> RDMA1 ->
+ * DPI0 -> SiI9022 (i2c3 @0x39). DPI0 drives 12 data lines on both clock
+ * edges (stock sil9022_dpi_func1, GPIO13-28, same set as
+ * mt8183-pumpkin). The TMDS output reaches the right USB-C port through a
+ * switch that cosmo-fusb301a sets when it detects the Planet adapter.
+ */
 &ovl_2l1 {
-	status = "disabled";
+	status = "okay";
 };
 
 &rdma1 {
-	status = "disabled";
+	status = "okay";
+};
+
+&dpi0 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&dpi_func_pins>;
+	pinctrl-1 = <&dpi_idle_pins>;
+	status = "okay";
+};
+
+&dpi_out {
+	remote-endpoint = <&sii9022_in>;
+};
+
+/ {
+	/*
+	 * Stock sil9022_1v2_en (GPIO160). The boot loader leaves it high;
+	 * stock drives it low only with HDMI and the keyboard light both off.
+	 */
+	sii9022_1v2: regulator-sii9022-1v2 {
+		compatible = "regulator-fixed";
+		regulator-name = "sii9022-1v2";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		gpio = <&pio 160 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-names = "default";
+		pinctrl-0 = <&sii9022_1v2_pins>;
+	};
+
+	/* Reached through the Planet USB-C adapter on the right port. */
+	hdmi-connector {
+		compatible = "hdmi-connector";
+		label = "hdmi";
+		type = "a";
+
+		port {
+			hdmi_connector_in: endpoint {
+				remote-endpoint = <&sii9022_out>;
+			};
+		};
+	};
+};
+
+&pio {
+	dpi_func_pins: dpi-func-pins {
+		pins-dpi {
+			pinmux = <PINMUX_GPIO13__FUNC_DBPI_D0>,
+				 <PINMUX_GPIO14__FUNC_DBPI_D1>,
+				 <PINMUX_GPIO15__FUNC_DBPI_D2>,
+				 <PINMUX_GPIO16__FUNC_DBPI_D3>,
+				 <PINMUX_GPIO17__FUNC_DBPI_D4>,
+				 <PINMUX_GPIO18__FUNC_DBPI_D5>,
+				 <PINMUX_GPIO19__FUNC_DBPI_D6>,
+				 <PINMUX_GPIO20__FUNC_DBPI_D7>,
+				 <PINMUX_GPIO21__FUNC_DBPI_D8>,
+				 <PINMUX_GPIO22__FUNC_DBPI_D9>,
+				 <PINMUX_GPIO23__FUNC_DBPI_D10>,
+				 <PINMUX_GPIO24__FUNC_DBPI_D11>,
+				 <PINMUX_GPIO25__FUNC_DBPI_HSYNC>,
+				 <PINMUX_GPIO26__FUNC_DBPI_VSYNC>,
+				 <PINMUX_GPIO27__FUNC_DBPI_DE>,
+				 <PINMUX_GPIO28__FUNC_DBPI_CK>;
+			bias-disable;
+		};
+	};
+
+	/* Stock sil9022_dpi_gpio: GPIO mode, output low. */
+	dpi_idle_pins: dpi-idle-pins {
+		pins-idle {
+			pinmux = <PINMUX_GPIO13__FUNC_GPIO13>,
+				 <PINMUX_GPIO14__FUNC_GPIO14>,
+				 <PINMUX_GPIO15__FUNC_GPIO15>,
+				 <PINMUX_GPIO16__FUNC_GPIO16>,
+				 <PINMUX_GPIO17__FUNC_GPIO17>,
+				 <PINMUX_GPIO18__FUNC_GPIO18>,
+				 <PINMUX_GPIO19__FUNC_GPIO19>,
+				 <PINMUX_GPIO20__FUNC_GPIO20>,
+				 <PINMUX_GPIO21__FUNC_GPIO21>,
+				 <PINMUX_GPIO22__FUNC_GPIO22>,
+				 <PINMUX_GPIO23__FUNC_GPIO23>,
+				 <PINMUX_GPIO24__FUNC_GPIO24>,
+				 <PINMUX_GPIO25__FUNC_GPIO25>,
+				 <PINMUX_GPIO26__FUNC_GPIO26>,
+				 <PINMUX_GPIO27__FUNC_GPIO27>,
+				 <PINMUX_GPIO28__FUNC_GPIO28>;
+			output-low;
+			bias-disable;
+		};
+	};
+
+	sii9022_1v2_pins: sii9022-1v2-pins {
+		pins-en {
+			pinmux = <PINMUX_GPIO160__FUNC_GPIO160>;
+		};
+	};
+
+	/* Stock sil9022_rst (GPIO159) and sil9022_eint_as_int (GPIO78). */
+	sii9022_pins: sii9022-pins {
+		pins-reset {
+			pinmux = <PINMUX_GPIO159__FUNC_GPIO159>;
+		};
+
+		pins-int {
+			pinmux = <PINMUX_GPIO78__FUNC_GPIO78>;
+			input-enable;
+			bias-disable;
+		};
+	};
 };
 
 &{/soc/dma-controller0@14001000} {
@@ -2137,6 +2252,42 @@
 	};
 
 	/*
+	 * SiI9022 HDMI bridge (stock sii9022_hdmi @0x39, EDID @0x50 through
+	 * its DDC). Input: 12-bit dual-edge RGB from DPI0.
+	 */
+	hdmi-bridge@39 {
+		compatible = "sil,sii9022";
+		reg = <0x39>;
+		interrupts-extended = <&pio 78 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&pio 159 GPIO_ACTIVE_LOW>;
+		cvcc12-supply = <&sii9022_1v2>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&sii9022_pins>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				sii9022_in: endpoint {
+					remote-endpoint = <&dpi_out>;
+					bus-width = <12>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				sii9022_out: endpoint {
+					remote-endpoint = <&hdmi_connector_in>;
+				};
+			};
+		};
+	};
+
+	/*
 	 * Right USB-C port CC logic (stock mt6771.dts fusb301a-pin: ID on
 	 * GPIO166, debounce 64; usb_typec.c: mode 0x10 DRP). GPIO79 routes
 	 * USB 2 data and the right VBUS switch to the right port; GPIO178 is
@@ -2150,6 +2301,10 @@
 		pinctrl-0 = <&fusb301a_pins>;
 		mux-gpios = <&pio 79 GPIO_ACTIVE_HIGH>;
 		vbus-gpios = <&pio 178 GPIO_ACTIVE_HIGH>;
+		/* Stock sil9022_hdmi_det_stat, fusb301a_sw_en, fusb301a_sw_sel. */
+		hdmi-detect-gpios = <&pio 54 GPIO_ACTIVE_HIGH>;
+		hdmi-enable-gpios = <&pio 177 GPIO_ACTIVE_LOW>;
+		hdmi-select-gpios = <&pio 176 GPIO_ACTIVE_HIGH>;
 		left-vbus-supply = <&mt6370_otg_vbus>;
 		usb-role-switch = <&ssusb>;
 
@@ -2178,6 +2333,19 @@
 			pinmux = <PINMUX_GPIO79__FUNC_GPIO79>;
 			output-low;
 		};
+
+		/* Stock aeon_sil9022_hdmi_det_stat: input, pull-down. */
+		pins-hdmi-detect {
+			pinmux = <PINMUX_GPIO54__FUNC_GPIO54>;
+			input-enable;
+			bias-pull-down;
+		};
+
+		/* Stock fusb300_gpio_init(): switch off (177 high), USB (176 low). */
+		pins-hdmi-switch {
+			pinmux = <PINMUX_GPIO176__FUNC_GPIO176>,
+				 <PINMUX_GPIO177__FUNC_GPIO177>;
+		};
 	};
 };
 
@@ -2192,7 +2360,6 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&kbd_pwm_pins>;
 	power-supply = <&cosmo_right_5v>;
-	hdmi-detect-gpios = <&pio 54 GPIO_ACTIVE_HIGH>;
 };
 
 &pio {
@@ -2570,8 +2737,9 @@
  * Idle pin levels as stock (live readback of all 180 pins, stock vs this
  * kernel, docs/session-log.md 2026-10-29). Nothing else drives these pins.
  * 101/102: camera resets, stock low (102 = front camera reset, now held
- * low by the gc5035 node while the camera is off). 177: stock high, set by the stock
- * Type-C init (usb_typec.c fusb300_init). 111 (second speaker amp, stock
+ * low by the gc5035 node while the camera is off). 177 (stock high, set by
+ * the stock Type-C init, usb_typec.c fusb300_gpio_init) is now held high by
+ * the typec@25 node as its HDMI switch enable (HDMI H1). 111 (second speaker amp, stock
  * output low) is now held low by its aw8738 node (audio A1).
  */
 &pio {
@@ -2580,13 +2748,6 @@
 		gpios = <101 GPIO_ACTIVE_HIGH>;
 		output-low;
 		line-name = "cam-rst0-idle";
-	};
-
-	typec-177-hog {
-		gpio-hog;
-		gpios = <177 GPIO_ACTIVE_HIGH>;
-		output-high;
-		line-name = "typec-177-idle";
 	};
 };
 

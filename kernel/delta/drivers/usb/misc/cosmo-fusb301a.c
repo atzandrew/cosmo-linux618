@@ -26,6 +26,14 @@
  * - the SSUSB VBUS supply ("left-vbus") passes through this driver, so the
  *   left port's OTG boost stays off while the right port is the host
  *   (stock's right-port host never turns the left boost on).
+ *
+ * HDMI (stock fusb300_eint_work()): the SiI9022 HDMI output reaches the
+ * right port through a switch. On a sink attach, stock powers the port
+ * (GPIO178), waits 100 ms and reads GPIO54; high means the Planet HDMI
+ * adapter. It then enables the switch (GPIO177 low) and selects HDMI
+ * (GPIO176 high), and leaves USB data on the left. Detach (or a CC error)
+ * puts the switch back (GPIO177 high, GPIO176 low). Here the HDMI lines
+ * are optional: without them every sink is a USB device, as before.
  */
 
 #include <linux/delay.h>
@@ -60,6 +68,8 @@
 #define FUSB_HOST_SETTLE_MS	200
 /* Right-port power-off time for a replug (sysfs "replug"). */
 #define FUSB_REPLUG_OFF_MS	500
+/* Stock: adapter power to HDMI detect read. */
+#define FUSB_HDMI_DETECT_MS	100
 
 /* Debug: freeze the attach logic so the chip can be probed by hand. */
 static bool hold;
@@ -71,6 +81,9 @@ struct cosmo_fusb {
 	struct i2c_client *client;
 	struct gpio_desc *mux;		/* GPIO79: high = right port */
 	struct gpio_desc *vbus;		/* GPIO178: shared 5 V enable */
+	struct gpio_desc *hdmi_detect;	/* GPIO54: high = HDMI adapter */
+	struct gpio_desc *hdmi_enable;	/* GPIO177 (active low): switch on */
+	struct gpio_desc *hdmi_select;	/* GPIO176: high = HDMI */
 	struct regulator *left_vbus;	/* MT6370 OTG boost (left port) */
 	struct usb_role_switch *role_sw;
 	struct delayed_work poll;
@@ -82,6 +95,8 @@ struct cosmo_fusb {
 	bool left_req;		/* left-vbus regulator enabled by SSUSB */
 	bool left_on;		/* MT6370 OTG boost actually enabled */
 	bool right_host;	/* sink on the right, host role ours */
+	bool hdmi;		/* HDMI adapter on the right, switch on */
+	bool detecting;		/* port powered for the HDMI detect read */
 	bool source_seen;	/* source on the right: GPIO178 must stay off */
 	bool replugging;	/* right port briefly unpowered (sysfs replug) */
 	enum usb_role prev_role;
@@ -95,7 +110,8 @@ static int cosmo_fusb_read(struct cosmo_fusb *fusb, u8 reg)
 /* Lock held. */
 static void cosmo_fusb_apply_vbus(struct cosmo_fusb *fusb)
 {
-	bool on = (fusb->kbd_want || fusb->right_host) &&
+	bool on = (fusb->kbd_want || fusb->right_host || fusb->hdmi ||
+		   fusb->detecting) &&
 		  !fusb->source_seen && !fusb->replugging;
 
 	gpiod_set_value_cansleep(fusb->vbus, on);
@@ -182,6 +198,44 @@ static void cosmo_fusb_right_detach(struct cosmo_fusb *fusb)
 		 usb_role_string(fusb->prev_role));
 }
 
+/* Lock held. True when the sink just attached is the HDMI adapter. */
+static bool cosmo_fusb_is_hdmi(struct cosmo_fusb *fusb)
+{
+	int detect;
+
+	if (!fusb->hdmi_detect)
+		return false;
+	/* The adapter is powered from the port; it signals once it is up. */
+	fusb->detecting = true;
+	cosmo_fusb_apply_vbus(fusb);
+	msleep(FUSB_HDMI_DETECT_MS);
+	detect = gpiod_get_value_cansleep(fusb->hdmi_detect);
+	fusb->detecting = false;
+	if (detect < 0)
+		dev_warn(fusb->dev, "HDMI detect read failed: %d\n", detect);
+	return detect > 0;
+}
+
+/* Lock held. */
+static void cosmo_fusb_hdmi_attach(struct cosmo_fusb *fusb)
+{
+	fusb->hdmi = true;
+	cosmo_fusb_apply_vbus(fusb);
+	gpiod_set_value_cansleep(fusb->hdmi_select, 1);
+	gpiod_set_value_cansleep(fusb->hdmi_enable, 1);
+	dev_info(fusb->dev, "right port: HDMI adapter attached\n");
+}
+
+/* Lock held. */
+static void cosmo_fusb_hdmi_detach(struct cosmo_fusb *fusb)
+{
+	fusb->hdmi = false;
+	gpiod_set_value_cansleep(fusb->hdmi_enable, 0);
+	gpiod_set_value_cansleep(fusb->hdmi_select, 0);
+	cosmo_fusb_apply_vbus(fusb);
+	dev_info(fusb->dev, "right port: HDMI adapter detached\n");
+}
+
 static void cosmo_fusb_update(struct cosmo_fusb *fusb)
 {
 	int status, type;
@@ -211,10 +265,16 @@ static void cosmo_fusb_update(struct cosmo_fusb *fusb)
 		cosmo_fusb_apply_vbus(fusb);
 	}
 
-	if (sink && !fusb->right_host)
-		cosmo_fusb_right_attach(fusb);
-	else if (!sink && fusb->right_host)
+	if (sink && !fusb->right_host && !fusb->hdmi) {
+		if (cosmo_fusb_is_hdmi(fusb))
+			cosmo_fusb_hdmi_attach(fusb);
+		else
+			cosmo_fusb_right_attach(fusb);
+	} else if (!sink && fusb->right_host) {
 		cosmo_fusb_right_detach(fusb);
+	} else if (!sink && fusb->hdmi) {
+		cosmo_fusb_hdmi_detach(fusb);
+	}
 out:
 	mutex_unlock(&fusb->lock);
 }
@@ -402,8 +462,22 @@ static ssize_t replug_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_WO(replug);
 
+static ssize_t hdmi_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	struct cosmo_fusb *fusb = dev_get_drvdata(dev);
+	bool hdmi;
+
+	mutex_lock(&fusb->lock);
+	hdmi = fusb->hdmi;
+	mutex_unlock(&fusb->lock);
+	return sysfs_emit(buf, "%d\n", hdmi);
+}
+static DEVICE_ATTR_RO(hdmi);
+
 static struct attribute *cosmo_fusb_attrs[] = {
 	&dev_attr_replug.attr,
+	&dev_attr_hdmi.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(cosmo_fusb);
@@ -417,6 +491,8 @@ static void cosmo_fusb_cleanup(void *data)
 	mutex_lock(&fusb->lock);
 	if (fusb->right_host)
 		cosmo_fusb_right_detach(fusb);
+	if (fusb->hdmi)
+		cosmo_fusb_hdmi_detach(fusb);
 	fusb->left_req = false;
 	cosmo_fusb_apply_left(fusb);
 	mutex_unlock(&fusb->lock);
@@ -451,6 +527,25 @@ static int cosmo_fusb_probe(struct i2c_client *client)
 	fusb->vbus = devm_gpiod_get(dev, "vbus", GPIOD_OUT_LOW);
 	if (IS_ERR(fusb->vbus))
 		return dev_err_probe(dev, PTR_ERR(fusb->vbus), "no vbus GPIO\n");
+	/* Stock fusb300_gpio_init(): HDMI switch off, USB selected. */
+	fusb->hdmi_enable = devm_gpiod_get_optional(dev, "hdmi-enable",
+						    GPIOD_OUT_LOW);
+	if (IS_ERR(fusb->hdmi_enable))
+		return dev_err_probe(dev, PTR_ERR(fusb->hdmi_enable),
+				     "bad hdmi-enable GPIO\n");
+	fusb->hdmi_select = devm_gpiod_get_optional(dev, "hdmi-select",
+						    GPIOD_OUT_LOW);
+	if (IS_ERR(fusb->hdmi_select))
+		return dev_err_probe(dev, PTR_ERR(fusb->hdmi_select),
+				     "bad hdmi-select GPIO\n");
+	fusb->hdmi_detect = devm_gpiod_get_optional(dev, "hdmi-detect",
+						    GPIOD_IN);
+	if (IS_ERR(fusb->hdmi_detect))
+		return dev_err_probe(dev, PTR_ERR(fusb->hdmi_detect),
+				     "bad hdmi-detect GPIO\n");
+	/* Detection without the switch would power the port for nothing. */
+	if (!fusb->hdmi_enable || !fusb->hdmi_select)
+		fusb->hdmi_detect = NULL;
 	fusb->left_vbus = devm_regulator_get(dev, "left-vbus");
 	if (IS_ERR(fusb->left_vbus))
 		return dev_err_probe(dev, PTR_ERR(fusb->left_vbus),

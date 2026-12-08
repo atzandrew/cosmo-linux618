@@ -2,11 +2,12 @@
 /*
  * Cosmo keyboard backlight: stock MT6771 PWM1 FIFO and the shared GPIO178
  * 5 V rail (owned by the cosmo-fusb301a driver, used here as a regulator).
- * Vendor receipts and the HDMI ownership restriction: docs/leds-stock.md.
+ * Vendor receipts: docs/leds-stock.md. Stock only lowers GPIO178 when HDMI
+ * detect (GPIO54) is low; cosmo-fusb301a now keeps the rail on itself while
+ * the HDMI adapter is attached, so releasing the regulator is always safe.
  */
 #include <linux/bitfield.h>
 #include <linux/clk.h>
-#include <linux/gpio/consumer.h>
 #include <linux/io.h>
 #include <linux/leds.h>
 #include <linux/module.h>
@@ -36,7 +37,6 @@ struct cosmo_kbd {
 	struct clk_bulk_data clocks[3];
 	struct regulator *power;	/* GPIO178 rail, shared with the right USB-C port */
 	bool powered;
-	struct gpio_desc *hdmi_detect;
 	struct led_classdev led;
 	/* Serializes brightness, clock lifetime and shared-enable decisions. */
 	struct mutex lock;
@@ -70,7 +70,7 @@ static int cosmo_kbd_set(struct led_classdev *led,
 {
 	struct cosmo_kbd *kbd = container_of(led, struct cosmo_kbd, led);
 	bool new_clocks = false;
-	int detect, ret = 0;
+	int ret = 0;
 	u32 enabled;
 
 	if (brightness >= ARRAY_SIZE(cosmo_kbd_data))
@@ -78,8 +78,6 @@ static int cosmo_kbd_set(struct led_classdev *led,
 
 	mutex_lock(&kbd->lock);
 	if (!brightness) {
-		/* A failed detect read must never cause shared power to drop. */
-		detect = gpiod_get_value_cansleep(kbd->hdmi_detect);
 		if (kbd->running) {
 			enabled = readl(kbd->base + COSMO_PWM_ENABLE);
 			writel(enabled & ~BIT(0), kbd->base + COSMO_PWM_ENABLE);
@@ -88,13 +86,7 @@ static int cosmo_kbd_set(struct led_classdev *led,
 						   kbd->clocks);
 			kbd->running = false;
 		}
-		if (detect < 0) {
-			ret = detect;
-			goto out;
-		}
-		/* Stock only lowers GPIO178 if GPIO54 is low. */
-		if (!detect)
-			ret = cosmo_kbd_power(kbd, false);
+		ret = cosmo_kbd_power(kbd, false);
 		goto out;
 	}
 
@@ -173,10 +165,6 @@ static int cosmo_kbd_probe(struct platform_device *pdev)
 	if (enabled & GENMASK(3, 0))
 		return dev_err_probe(dev, -EBUSY, "Firmware PWM still enabled\n");
 
-	kbd->hdmi_detect = devm_gpiod_get(dev, "hdmi-detect", GPIOD_IN);
-	if (IS_ERR(kbd->hdmi_detect))
-		return dev_err_probe(dev, PTR_ERR(kbd->hdmi_detect),
-				     "Cannot get HDMI detect\n");
 	kbd->power = devm_regulator_get(dev, "power");
 	if (IS_ERR(kbd->power))
 		return dev_err_probe(dev, PTR_ERR(kbd->power),

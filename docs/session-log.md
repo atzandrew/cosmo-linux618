@@ -5087,3 +5087,111 @@ this branch) were compiled in the tree with a full kernel build on a
 local branch and booted on the SSD2092 unit; calls in and out used the
 in-tree modules (earpiece, microphone; Hostless_Speech shows up as PCM
 device 7). Still not tested on an NT36672 unit.
+
+## 2026-12-07: HDMI H1: DPI0 -> SiI9022 -> right USB-C (image h1)
+
+Stock findings in `docs/hdmi-stock.md` (stock DT pins, plug sequence
+`usb_typec.c:305-380`). The SiI9022 sends HDMI TMDS out of the right USB-C
+port through a switch (GPIO177 enable, active low; GPIO176 select); this
+is not DP alt mode, so only the Planet adapter (or a copy of its wiring)
+can work. The user has the Planet adapter.
+
+Changes:
+- `drivers/gpu/drm/bridge/sii902x.c` + `sil,sii9022.yaml`: `bus-width =
+  <12>` gives a `RGB888_2X12_LE` input (TPI reg 0x08 without BUS_24BIT);
+  optional endpoint `pclk-sample` sets the edge select bit (default 0, as
+  the driver always did). Also puts the port@0 endpoint node reference.
+- `cosmo-fusb301a.c` + binding: optional `hdmi-detect` (GPIO54),
+  `hdmi-enable` (GPIO177, active low) and `hdmi-select` (GPIO176). On a sink
+  attach: right 5 V on, 100 ms, read GPIO54; if high, HDMI (switch on,
+  USB data stays left, no host role), else the USB host path as before.
+  The rail stays on while HDMI is attached. sysfs `hdmi` (read only).
+- `leds-cosmo-kbd.c` + binding: no longer reads GPIO54. Keyboard off
+  always releases the right-vbus regulator; cosmo-fusb301a keeps the rail
+  on for HDMI.
+- DT: `ovl_2l1`, `rdma1`, `dpi0` okay (pins GPIO13-28 as stock and
+  mt8183-pumpkin; idle = GPIO output low as stock); `hdmi-bridge@39` on
+  i2c3 (IRQ GPIO78 level low, reset GPIO159, cvcc12 = fixed regulator on
+  GPIO160); `hdmi-connector` (type a). `&pwm1` loses `hdmi-detect-gpios`.
+- Config: `DRM_SII902X=m`, `DRM_DISPLAY_CONNECTOR=m` in cosmo.config.
+
+Pre-flash check (display path change; explicit yes needed):
+- Risk flags: mediatek-drm gains a second CRTC (ext path). If DPI0 or the
+  SiI9022 chain never probes, the component bind waits, and the panel
+  stays on simpledrm (the takeover runs only after a successful bind, so
+  the boot console stays). Right-port sink attach now powers the port
+  100 ms before the host role is set (stock order). GPIO160 now belongs to
+  a regulator (low at boot until sii902x enables it; low already measured
+  harmless 2026-10-28). No panel, DSI, PMIC keys, watchdog or reset change.
+- Escapes: power-key reset (observed 2026-10-25, PMIC keys untouched,
+  build-boot-img check passed); watchdog reset (observed 2026-10-25,
+  untouched); tripwire to rescue (observed try20, unchanged).
+- No dedicated watchdog-test boot: keyboard backlight only, no keyboard
+  input change.
+
+Pass / fail, fixed before flashing:
+1. Boots h1; panel and KWin as before; `sii902x` probes (chip ID), card
+   lists an HDMI-A connector (disconnected); no new oops or errors.
+2. No adapter: keyboard backlight on/off as before; a USB device on the
+   right port still enumerates (host path unchanged).
+3. Adapter + monitor on the right port: "HDMI adapter attached", sysfs
+   `hdmi` = 1, HDMI-A connected with EDID modes; KWin offers the output.
+4. Picture: correct colors and geometry. Wrong colors -> try
+   `pclk-sample = <1>` (DTB only).
+5. Unplug: "HDMI adapter detached", switch back to USB.
+
+Build: KLOCAL=-h1, release 6.18.58-cosmo-h1, appended DTB
+mt6771-cosmo-communicator (default; unit is NT36672, checked via
+/sys/bus/mipi-dsi). Image.gz-dtb ed1c7697...,
+h1-boot.img ce8adaeecf0d4e52126b84d0873c590d273d1632bbe09fadd1448b227ab79284.
+Modules installed to /usr/lib/modules/6.18.58-cosmo-h1 (375, depmod).
+
+Result (h1): item 1 FAIL. Boots 6.18.58-cosmo-h1; mediatek-drm binds
+with DSI-1 (connected) and HDMI-A-1 (disconnected); sii902x bound (3-0039,
+"supply iovcc not found, using dummy regulator"). But cosmo-fusb301a:
+"error -EBUSY: bad hdmi-enable GPIO": GPIO177 was still claimed by the
+G1 idle-level hog `typec-177-hog` (f7f5853). Without the FUSB301A probe
+there is no right-vbus / left-vbus regulator: no keyboard backlight LED
+device and no left-port VBUS path.
+
+### h1b: GPIO177 hog removed (DT only)
+
+The typec@25 node now holds GPIO177 at the same idle level (high: hdmi
+switch enable, active low, requested deasserted at probe), so the hog is
+dropped. No other hog or claim on GPIO54/176 (checked). Same release
+6.18.58-cosmo-h1; all 375 module hashes identical to the installed tree.
+Image.gz-dtb 2499f447..., h1b-boot.img
+31e77b81da9df4b85fa093e23f2a03839137c624d66c903b7d3b1335870d3c49.
+Pre-flash check as h1 (same risk flags and escapes); DT-only delta from h1.
+
+Result (h1b), 2026-12-07:
+1. PASS. Boots 6.18.58-cosmo-h1; cosmo-fusb301a, sii902x (3-0039),
+   mediatek-drm (DSI-1 connected, HDMI-A-1 disconnected) all bound; no
+   new kernel error lines vs the pr7 boot (only Wi-Fi StatsLog counters).
+2. Keyboard backlight on (brightness 1) and off (0, dark) PASS. Right-port
+   USB device NOT TESTED (no device on hand).
+3. Adapter (Planet) + 1080p60 monitor on the right port: "right port: HDMI
+   adapter attached" at 276 s; GPIO54 hi, 177 lo (switch on), 176 hi,
+   178 hi; DPI pins func1. SiI9022 INT status 0x0c (HPD + RxSense);
+   HDMI-A-1 connected; KWin offered extend. But EDID 0 bytes (i2c-12 @0x50
+   NACK) and no picture at the fallback 1024x768 (DVI mode).
+   Cause: the monitor's DDC goes through the STM32's right-port data
+   switch. STM32 SYNC_RIGHT_USB_OTG_STATUS (cmd 144) by hand through
+   cosmo-codi: type 0 -> EDID header reads; types 2 and 1 -> NACK.
+   cosmo-codi only ever sends 2 then 1 (USB). With type 0 left set and the
+   adapter replugged: EDID 256 bytes, picture on the monitor.
+4. PASS (owner: colors right). Picture at 1440x900@60 (TPI 0x00 = 0x22ab, 88.75 MHz), HDMI mode
+   (TPI 0x1a = 0x01), 12-bit input on the falling edge (pclk-sample 0).
+5. Detach/attach events seen on every replug (not yet checked for
+   switch-back state).
+Flipping the USB-C plug made no difference (same detect; GPIO176 high for
+both orientations, as stock).
+
+Open:
+- Permanent DDC routing: cosmo-codi must send type 0 on HDMI attach and
+  2, 1 on detach; needs an HDMI event from cosmo-fusb301a.
+- 1080p: mainline mt8183_conf max_clock_khz = 100000 (mtk_dpi.c) drops
+  1920x1080@60 (148.5 MHz); the largest surviving mode is 1440x900.
+  Needs a source for the MT8183 DPI limit before raising it.
+- HDMI audio (I2S3 to the SiI9022), suspend with HDMI, right-port USB with
+  h1b.

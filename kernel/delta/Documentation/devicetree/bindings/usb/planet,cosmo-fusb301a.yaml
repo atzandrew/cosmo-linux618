@@ -19,6 +19,11 @@ description: |
   supply, passed through to left-vbus-supply unless the right port is
   the host).
 
+  The SiI9022 HDMI output reaches the right port through a switch. With
+  the three hdmi-* GPIOs present, a sink attach powers the port, waits
+  100 ms and reads hdmi-detect; high means the Planet HDMI adapter, and
+  the switch is enabled and set to HDMI instead of starting the USB host.
+
 properties:
   compatible:
     const: planet,cosmo-fusb301a
@@ -42,6 +47,18 @@ properties:
   vbus-gpios:
     maxItems: 1
     description: Shared 5 V rail enable (keyboard backlight, right VBUS).
+
+  hdmi-detect-gpios:
+    maxItems: 1
+    description: High while a powered HDMI adapter is on the right port.
+
+  hdmi-enable-gpios:
+    maxItems: 1
+    description: HDMI switch enable.
+
+  hdmi-select-gpios:
+    maxItems: 1
+    description: HDMI switch select, asserted for HDMI.
 
   left-vbus-supply:
     description: Left port OTG VBUS source.
