@@ -76,6 +76,12 @@ typedef struct {
 } ConnectContext;
 
 struct _MMBearerMtkCcciPrivate {
+    /* Address type the modem gave in "+EIF: <ifid>, ifdown, <type>" (0 seen).
+     * The confirmation must repeat it: with 1 the modem answers CME 65535 and
+     * never frees the interface index, the next PDN takes the next one, and
+     * after about 15 reconnects (one per system sleep) every +EAPNACT fails
+     * with CME 3843 or 4355 until the modem is restarted (2026-12-08). */
+    gint ifdown_type;
     ConnectContext *connect_ctx;
     gint            ifid;
     MMPortSerialAt *eif_port;   /* port with our +EIF handler while connected */
@@ -167,6 +173,12 @@ eif_received (MMPortSerialAt  *port,
     fields = split_fields (str);
     if (g_strv_length (fields) < 2 || !mm_get_int_from_str (fields[0], &ifid))
         return;
+
+    if (g_str_equal (fields[1], "ifdown") && self->priv->ifid >= 0 && ifid == self->priv->ifid) {
+        gint type;
+
+        self->priv->ifdown_type = (g_strv_length (fields) >= 3 && mm_get_int_from_str (fields[2], &type)) ? type : 0;
+    }
 
     if (!ctx) {
         /* Report from idle: the disconnection removes this handler, and the port
@@ -926,7 +938,8 @@ deactivate_ready (MMBaseModem  *modem,
         return;
     }
 
-    command = g_strdup_printf ("+EIF=%d,\"ifst\",\"down\",1", ctx->ifid);
+    command = g_strdup_printf ("+EIF=%d,\"ifst\",\"down\",%d", ctx->ifid,
+                               MM_BEARER_MTK_CCCI (g_task_get_source_object (task))->priv->ifdown_type);
     mm_base_modem_at_command_full (ctx->modem,
                                    MM_IFACE_PORT_AT (ctx->primary),
                                    command,
@@ -1013,7 +1026,7 @@ report_connection_status (MMBaseBearer             *_self,
                 g_autofree gchar *command = NULL;
 
                 mm_obj_dbg (self, "releasing interface %d", ifid);
-                command = g_strdup_printf ("+EIF=%d,\"ifst\",\"down\",1", ifid);
+                command = g_strdup_printf ("+EIF=%d,\"ifst\",\"down\",%d", ifid, self->priv->ifdown_type);
                 mm_base_modem_at_command_full (modem,
                                                MM_IFACE_PORT_AT (primary),
                                                command,
