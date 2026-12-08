@@ -5195,3 +5195,67 @@ Open:
   Needs a source for the MT8183 DPI limit before raising it.
 - HDMI audio (I2S3 to the SiI9022), suspend with HDMI, right-port USB with
   h1b.
+
+## 2026-12-07: HDMI H2: plug-and-play DDC + 1080p test (image h2)
+
+Changes on 810233e:
+- cosmo-fusb301a: sysfs_notify on "hdmi" changes; "replug" also works
+  while HDMI is attached (port power cycle -> monitor hotplug again).
+- mtk_dpi.c (new delta, Cosmo-only test): mt8183_conf max_clock_khz
+  100000 -> 150000 (as mt8186/mt8192) to allow 1920x1080@60 (148.5 MHz;
+  PLL factor 4 -> 594 MHz, inside the existing factor table).
+- gemini-debian cosmo-codi: watches 3-0025/hdmi; HDMI attached -> STM32
+  SYNC_RIGHT_USB_OTG_STATUS type 0, 100 ms, replug; otherwise the usual
+  2, 1. Boot, "usb" and "reset" follow the same state. Installed on the
+  device (/usr/local/sbin/cosmo-codi ab536c33...), runs from the next boot.
+
+Pre-flash check (display path change; explicit yes needed):
+- Risk flags: DPI0 may now run up to 148.5 MHz (above the mainline cap; at
+  worst no or broken picture on the external monitor; DSI path untouched).
+  Right-port power cycle on HDMI attach (keyboard light dark ~0.5 s).
+  No panel, PMIC keys, watchdog or reset change.
+- Escapes: power-key reset (observed 2026-10-25, untouched, build check
+  passed); watchdog reset (observed 2026-10-25, untouched); tripwire to
+  rescue (observed try20, unchanged).
+
+Pass / fail:
+1. Boots h2, panel and KWin as before; no new kernel errors.
+2. Adapter plugged after boot: "HDMI adapter attached", cosmo-codi "DDC
+   switch on", one power cycle, EDID 256 bytes, picture without manual
+   steps.
+3. HDMI-A-1 lists 1920x1080@60; KWin uses it; stable, correct picture. If
+   not: note what the monitor shows, fall back to 1440x900 in KWin.
+4. Unplug: detached; cosmo-codi sends 2, 1 (USB state back).
+
+Build: KLOCAL=-h2, release 6.18.58-cosmo-h2. Image.gz-dtb f2633ea8...,
+h2-boot.img 6db1e4f6595738f731bd442593734bfc17f65d68ec627d26291fae1863b2485f.
+Modules installed to /usr/lib/modules/6.18.58-cosmo-h2 (375, depmod).
+
+Result (h2), 2026-12-07:
+1. PASS. Boots 6.18.58-cosmo-h2; no new kernel error lines vs h1b.
+2. PASS. Adapter plugged after boot: cosmo-codi "HDMI attached", "DDC
+   switch on", kernel "HDMI adapter attached", "power cycled" (127.3 ->
+   127.9 s); EDID 256 bytes; picture with no manual steps.
+3. FAIL (picture). 1920x1080@60 listed (preferred) and set in KWin (the
+   saved 1440x900 was restored first; switched with kscreen-doctor). TPI
+   0x00 = 0x371f: 141.11 MHz (the monitor's preferred timing). Owner:
+   "weird color striping". 1440x900 (88.75 MHz) was clean on h1b.
+   Live pinctrl (debugfs pinctrl_paris/pins): GPIO13-28 drive 00 = 2 mA;
+   stock sets drive-strength = <7> (raw, = 16 mA on this pinctrl).
+
+### h2b: DPI pins drive-strength 16 mA (DT only)
+
+`drive-strength = <16>` on dpi_func_pins (mainline mA -> raw 7, as
+stock). pclk-sample unchanged (one variable). Same release
+6.18.58-cosmo-h2, module hashes identical to the installed tree.
+Image.gz-dtb f15f7614..., h2b-boot.img
+ad8e3e8c2a8c7f781beb48e5f012b643de48fd38280b1cc6b24a428f6c331803.
+Pre-flash check as h2; DT-only delta from h2.
+
+Result (h2b), 2026-12-07: PASS (picture). Drive 07 (16 mA) on GPIO13-28
+(debugfs). Adapter left plugged through the reboot: cosmo-codi "HDMI, DDC
+switch on", power cycle, EDID 256 bytes, KWin back at 1920x1080@60 scale 1
+(141.11 MHz, the monitor's preferred timing). Owner: "striping is gone,
+looks sharp". Not yet run: unplug back to USB state on h2b (item 4), a
+148.5 MHz (CEA) 1080p60 timing, right-port USB device, HDMI audio,
+suspend with HDMI.

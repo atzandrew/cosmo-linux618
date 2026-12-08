@@ -91,7 +91,25 @@ through the STM32 switch, adapter detect (GPIO54) once the adapter is
 powered from the right-port 5 V.
 
 Video limit: mainline `mt8183_conf.max_clock_khz = 100000` filters out
-1920x1080@60 (148.5 MHz).
+1920x1080@60 (148.5 MHz). H2 raises it to 150000 (Cosmo delta, as
+mt8186/mt8192); 1920x1080@60 at 141.11 MHz is clean once the DPI pins
+use stock drive strength (16 mA; at the 2 mA default it showed colour
+stripes).
+
+Plug-and-play (H2): cosmo-fusb301a notifies sysfs `hdmi`; cosmo-codi
+(gemini-debian) then sends STM32 type 0 and writes `replug`, so the
+monitor raises hotplug again with DDC in place.
+
+## Template for a third-party adapter (what the software expects)
+
+- CC: presents as a sink (Rd) on the right port, so the FUSB301A reports a
+  sink attach.
+- Powered from the right-port 5 V; GPIO54 must read high within 100 ms of
+  5 V (the Planet adapter does this; the pin it uses is not yet measured).
+- TMDS on the high-speed pairs through the GPIO176/177 switch, DDC through
+  the STM32 switch in type 0, HPD to the SiI9022.
+The pin-level map (which USB-C contact carries which HDMI signal) still
+needs a continuity test of the Planet adapter.
 
 ## Open (needs the adapter)
 

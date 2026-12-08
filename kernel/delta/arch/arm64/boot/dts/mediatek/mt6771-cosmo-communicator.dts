@@ -1846,6 +1846,12 @@
 				 <PINMUX_GPIO27__FUNC_DBPI_DE>,
 				 <PINMUX_GPIO28__FUNC_DBPI_CK>;
 			bias-disable;
+			/*
+			 * Stock drive-strength = <7> is the raw register value:
+			 * 16 mA. The 2 mA default gave colour stripes at
+			 * 1920x1080@60 (141 MHz, H2).
+			 */
+			drive-strength = <16>;
 		};
 	};
 

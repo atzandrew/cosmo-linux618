@@ -34,6 +34,12 @@
  * (GPIO176 high), and leaves USB data on the left. Detach (or a CC error)
  * puts the switch back (GPIO177 high, GPIO176 low). Here the HDMI lines
  * are optional: without them every sink is a USB device, as before.
+ *
+ * The monitor's DDC (EDID) also passes the cover-display STM32's data
+ * switch, which only userspace (cosmo-codi) can set. sysfs "hdmi" changes
+ * are signalled with sysfs_notify(), so cosmo-codi can set that switch and
+ * then write "replug": the port loses power briefly, the monitor drops and
+ * raises hotplug, and the display stack reads EDID with DDC in place.
  */
 
 #include <linux/delay.h>
@@ -224,6 +230,7 @@ static void cosmo_fusb_hdmi_attach(struct cosmo_fusb *fusb)
 	gpiod_set_value_cansleep(fusb->hdmi_select, 1);
 	gpiod_set_value_cansleep(fusb->hdmi_enable, 1);
 	dev_info(fusb->dev, "right port: HDMI adapter attached\n");
+	sysfs_notify(&fusb->dev->kobj, NULL, "hdmi");
 }
 
 /* Lock held. */
@@ -234,6 +241,7 @@ static void cosmo_fusb_hdmi_detach(struct cosmo_fusb *fusb)
 	gpiod_set_value_cansleep(fusb->hdmi_select, 0);
 	cosmo_fusb_apply_vbus(fusb);
 	dev_info(fusb->dev, "right port: HDMI adapter detached\n");
+	sysfs_notify(&fusb->dev->kobj, NULL, "hdmi");
 }
 
 static void cosmo_fusb_update(struct cosmo_fusb *fusb)
@@ -432,8 +440,9 @@ static const struct regulator_desc cosmo_fusb_regs[] = {
  * (plugged in through boot, before cosmo-codi's SYNC_RIGHT_USB_OTG_STATUS)
  * can stay unseen. cosmo-codi writes 1 here after setting the switch: the
  * right port loses power for FUSB_REPLUG_OFF_MS, so the device restarts.
- * Only while the right port is the host; the keyboard backlight (same
- * rail) goes dark for that time.
+ * Only while the right port is the host or drives the HDMI adapter; the
+ * keyboard backlight (same rail) goes dark for that time. With HDMI, the
+ * power cycle makes the monitor signal hotplug again.
  */
 static ssize_t replug_store(struct device *dev, struct device_attribute *attr,
 			    const char *buf, size_t count)
@@ -449,7 +458,7 @@ static ssize_t replug_store(struct device *dev, struct device_attribute *attr,
 		return count;
 
 	mutex_lock(&fusb->lock);
-	if (fusb->right_host) {
+	if (fusb->right_host || fusb->hdmi) {
 		fusb->replugging = true;
 		cosmo_fusb_apply_vbus(fusb);
 		msleep(FUSB_REPLUG_OFF_MS);
